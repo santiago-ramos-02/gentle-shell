@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isSessionScratchName } from "./session-scratch.ts";
 
 export function isWithinPath(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -66,7 +67,11 @@ export function canonicalizeTarget(raw: string, cwd: string, toolName: string): 
 }
 
 export function isTempTarget(target: string, env: NodeJS.ProcessEnv): boolean {
-	return [env.TMPDIR || tmpdir(), "/tmp", "/var/tmp"].some(path => {
+	const sessionTemp = env.TMPDIR || tmpdir();
+	// A session scratch sits in the temp folder the session started with, as shared
+	// as /tmp. Windows has no /tmp, so without this its temp folder would ask.
+	const roots = isSessionScratchName(sessionTemp) ? [sessionTemp, dirname(sessionTemp)] : [sessionTemp];
+	return [...roots, "/tmp", "/var/tmp"].some(path => {
 		if (!isAbsolute(path)) return false;
 		try {
 			const root = realpathSync.native(path);

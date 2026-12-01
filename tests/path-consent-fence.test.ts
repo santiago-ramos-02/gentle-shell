@@ -167,6 +167,21 @@ test("the existing session registry admits a linked worktree in the same clone",
 	assert.deepEqual(f.prompts, []);
 });
 
+test("the temp folder holding the session scratch needs no consent, as /tmp does where it exists", t => {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "fence-temp-")));
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const scratch = join(base, "gpAbC123");
+	const plain = join(base, "plain");
+	for (const dir of [scratch, plain]) mkdirSync(dir);
+	// Keep the fixed roots from covering the fixture on hosts that have them.
+	const native = realpathSync.native;
+	t.mock.method(realpathSync, "native", (path: string) => native(path === "/tmp" || path === "/var/tmp" ? plain : path));
+	const draft = join(base, "pr-body.md");
+	assert.equal(isTempTarget(draft, { TMPDIR: scratch }), true);
+	assert.equal(isTempTarget(draft, { TMPDIR: plain }), false, "only a session scratch names its parent");
+	assert.equal(isTempTarget(join(base, "..", "elsewhere.md"), { TMPDIR: scratch }), false);
+});
+
 test("session TMPDIR and exact files from both session skill indexes need no consent", async t => {
 	const f = fixture(t, { hasUI: false, skills: true });
 	// Use real checked-in skill files beyond this fixture's worktree. An isolated
