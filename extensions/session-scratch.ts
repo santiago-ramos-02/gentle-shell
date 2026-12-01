@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
+import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
 import {
 	checkArtifact,
 	CLEAN_RECENT_MS,
@@ -49,6 +50,9 @@ export const SCRATCH_COMMAND_USAGE = [
 	"  list   this session's scratch dir with its size, and the clones and worktrees recorded by this and ended sessions",
 	"  clean  remove scratch dirs; after one confirmation, remove recorded worktrees and clones with no uncommitted changes and no unpushed commits",
 ].join("\n");
+
+export const scratchPromptHint = (scratch: string) =>
+	`Temporary files: put drafts, notes, and other throwaway files in this session's scratch directory, ${scratch} (also $TMPDIR). It needs no approval and is removed when the session ends; writing elsewhere outside the project asks the user first.`;
 
 export interface SessionScratchOptions {
 	env?: NodeJS.ProcessEnv;
@@ -349,6 +353,13 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 			if ((event as { reason?: string }).reason === "reload") return;
 			const session = activeSessions.get(env);
 			try { if (session) endSession(session); } catch { /* best effort */ }
+		});
+		// File tools take explicit paths, so an agent that does not know its scratch
+		// guesses the system temp folder, which the path fence asks the user about.
+		pi.on("before_agent_start", (event) => {
+			const scratch = activeSessions.get(env)?.ledger.scratchDir ? env.TMPDIR?.trim() : undefined;
+			if (scratch) appendSystemPromptOnce(event.systemPromptOptions, scratchPromptHint(scratch));
+			return undefined;
 		});
 		pi.on("tool_call", (event, ctx) => {
 			// Only foreground bash: a background job's result arrives before its clone exists.

@@ -175,6 +175,19 @@ test("S2: on win32 TMP and TEMP follow the session scratch", async (t) => {
 	assert.equal(s.env.TEMP, undefined);
 });
 
+test("S2: the agent is told the session scratch, so its temporary files need no path approval", async (t) => {
+	const fx = fixture(t);
+	const s = session(fx);
+	await s.start();
+	const options = { appendSystemPrompt: "" };
+	await s.handlers.get("before_agent_start")!({ type: "before_agent_start", systemPromptOptions: options }, s.ctx);
+	assert.ok(options.appendSystemPrompt.includes(s.env.TMPDIR!), options.appendSystemPrompt);
+	await s.shutdown();
+	const after = { appendSystemPrompt: "" };
+	await s.handlers.get("before_agent_start")!({ type: "before_agent_start", systemPromptOptions: after }, s.ctx);
+	assert.equal(after.appendSystemPrompt, "", "an ended session names no scratch");
+});
+
 test("S2: a child session creates no scratch, ledger, capture, or command", async (t) => {
 	const fx = fixture(t);
 	const s = session(fx, { child: true });
