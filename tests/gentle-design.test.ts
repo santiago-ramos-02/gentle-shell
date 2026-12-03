@@ -918,7 +918,7 @@ test("the skill's Design system sync section names both files and the self-check
 	}
 });
 
-test("the skill's sync records motion apart from shadows, and 3D or timeline briefs route away from improvised WebGL", () => {
+test("the skill's sync records motion apart from shadows, and 3D briefs get a scene under stated limits", () => {
 	const source = readFileSync(SKILL_PATH, "utf8");
 	const start = source.indexOf("## Design system sync");
 	const section = source.slice(start, source.indexOf("\n## ", start + 1));
@@ -928,7 +928,47 @@ test("the skill's sync records motion apart from shadows, and 3D or timeline bri
 	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
 	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
 	assert.ok(row, "a decision gate routes 3D and timeline briefs");
-	for (const part of ["cannot load external modules, model files, or WebAssembly", "static or CSS-motion direction", "motion-and-spatial.md", "never improvise WebGL"]) assert.ok(row.includes(part), `the gate says ${part}`);
+	for (const part of ["cannot load from a CDN", "Self-contained 3D scenes", "Vendored libraries", "motion-and-spatial.md", "never a runtime fetch of a model or a texture"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+// A vendored library is the one exception to the self-contained artboard, so its conditions are the contract.
+test("a vendored library is allowed only with its provenance, its license and a scene that still degrades", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Vendored libraries");
+	assert.ok(start > 0, "the skill documents the vendored libraries rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"design/<slug>/vendor/",
+		"same-origin with a relative path",
+		"vendor/README.md",
+		"sha256",
+		"the license text ships beside it",
+		"One library per design",
+		"connect-src 'none'",
+		"self-contained for everything else",
+		"still degrades",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	const hardRules = source.slice(source.indexOf("## Hard Rules"), source.indexOf("## Decision Gates"));
+	assert.ok(hardRules.includes("Vendored libraries"), "the self-contained hard rule names its one exception");
+});
+
+// A hand-written scene is allowed; the limits that make it safe and visible are what the skill must state.
+test("the self-contained 3D rule names its limits and the traps that cost a debugging session", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Self-contained 3D scenes");
+	assert.ok(start > 0, "the skill documents the self-contained 3D scenes rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"Hand-write the WebGL",
+		"experimental-webgl",
+		"transform-style: preserve-3d",
+		"One turn, then still",
+		"prefers-reduced-motion: reduce",
+		"canvas[hidden]",
+		"node --check",
+		"frustum",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	for (const banned of ["three.js", "GLTF"]) assert.ok(/never|no |without/i.test(section), `the rule constrains ${banned} by naming what it excludes`);
 });
 
 const SERVER_PATH = fileURLToPath(new URL("../lib/design-canvas-server.ts", import.meta.url));

@@ -4,7 +4,7 @@ description: "Trigger: design a screen or page, mockup, landing page, UI directi
 license: Apache-2.0
 metadata:
   author: gentleman-programming
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Activation Contract
@@ -15,7 +15,7 @@ The `/gentle:design` commands are optional shortcuts: every action also works fr
 
 ## Hard Rules
 
-- Every artboard is one self-contained HTML file: inline CSS, JS, and SVG; system font stacks only. Never reference external URLs, CDNs, remote fonts, images, or scripts.
+- Every artboard is one self-contained HTML file: inline CSS, JS, and SVG; system font stacks only. Never reference external URLs, CDNs, remote fonts, images, or scripts. One exception, under "Vendored libraries": a library vendored inside the design folder and served from there.
 - Use realistic content for the audience; no lorem ipsum or placeholder names.
 - Accessible markup: semantic elements and landmarks, WCAG AA contrast, visible focus styles, `prefers-reduced-motion` respected for any motion.
 - When `design/system.md` exists, read it first and use only its tokens and component rules; run the Self-check from "Design system sync" before finishing any artboard.
@@ -32,9 +32,32 @@ The `/gentle:design` commands are optional shortcuts: every action also works fr
 | User wants to tune values (spacing, color, type scale) | Add sliders or controls in the artboard plus a "Copy as prompt" button that copies the chosen values as a prompt |
 | `design/<slug>/` already exists for a new brief | Pick a new slug; never overwrite another design |
 | A message carries design comments, or the user asks to apply them | Follow "Canvas comments" below |
-| The brief asks for 3D, WebGL, a camera journey, or timeline animation | Say plainly that artboards cannot load external modules, model files, or WebAssembly: their CSP blocks cross-origin modules, network loads, and WebAssembly. Offer a static or CSS-motion direction with a designed poster instead, following `gentle-ui-design`'s `motion-and-spatial.md`; never improvise WebGL |
+| The brief asks for 3D, WebGL, a camera journey, or timeline animation | Say plainly that artboards cannot load from a CDN: their CSP blocks cross-origin modules, network loads, and WebAssembly. A hand-written scene is allowed under "Self-contained 3D scenes"; a 3D library is allowed only as a vendored file inside the design under "Vendored libraries", and never a runtime fetch of a model or a texture. Offer the static or CSS-motion direction when the scene adds nothing to the job, following `gentle-ui-design`'s `motion-and-spatial.md` |
 | `/gentle:design sync`, or the user asks to capture the project's design system | Follow "Design system sync" below |
 | The user asks to show, stop, or list designs, or to implement an artboard | Call the `gentle_design` tool (`open`, `stop`, `list`, or `implement` with `<slug>/<artboard>`); follow the handoff text `implement` returns, and report progress with `action "handoff"`: `status: "in_progress"` when you start, `status: "implemented"` when done, with `previewUrl` set to the running app's loopback URL when one is running |
+
+## Self-contained 3D scenes
+
+A 3D brief can still get a real scene: it lives inside the artboard, built by you, under these limits.
+
+1. Hand-write the WebGL. One perspective camera, a depth test and per-face normals; generate the geometry in the file from primitives. No three.js, no GLTF or any other model file, no texture fetched from anywhere.
+2. Ask for `webgl`, then `experimental-webgl`. A null context is a normal outcome, not a failure to swallow silently.
+3. Keep a CSS 3D fallback that also turns: `transform-style: preserve-3d` on a turntable plus a `rotateY` keyframe. A machine without WebGL must still see the scene move.
+4. One turn, then still. Under `prefers-reduced-motion: reduce` the scene renders a single posed frame and schedules nothing.
+5. Keep the content in the DOM: price, labels and the primary action read and work with no scene at all.
+6. Hide the canvas with its own selector, `.stage canvas[hidden] { display: none }`: an author `display` rule outranks the user-agent `[hidden]` rule, so `canvas.hidden = true` alone leaves an empty box on the page.
+7. Verify what you can without a browser: `node --check` the inline script, and project the scene through its own matrices at several angles to confirm the geometry stays inside the frustum.
+
+## Vendored libraries
+
+One library may be vendored into a design, and only with all of these:
+
+1. It lives inside the design folder as `design/<slug>/vendor/<name>.<version>.min.js`. The canvas serves files only from inside a design, so a sibling `design/vendor/` is not reachable and an `assets/` copy is not either.
+2. The artboard loads it same-origin with a relative path (`./vendor/<name>.<version>.min.js`). Any other origin is refused by the artboard CSP, so never write a CDN URL.
+3. `design/<slug>/vendor/README.md` records the name, the exact version, the source URL and the `sha256` of the file, and the license text ships beside it. A vendor file nobody can trace is not allowed.
+4. One library per design. No transitive bundle, and no loader that fetches at runtime: `connect-src 'none'` blocks every request, so a model or a texture is embedded bytes or it does not exist.
+5. The artboard stays self-contained for everything else: inline CSS and SVG, system fonts, content in the DOM.
+6. A scene that needs the library still degrades: when the vendor file is missing or WebGL is unavailable, the artboard shows a designed fallback that still turns or holds a posed frame. A blank box means this rule was not followed.
 
 ## Before designing
 
