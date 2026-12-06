@@ -166,6 +166,10 @@ export const PATH_CONSENT_ROOTS_ENV = "GENTLE_PI_PATH_CONSENT_ROOTS";
 // #3612: set by a launching parent with an interactive UI, which relays the
 // child's outside-path confirmation to the human, in task and background mode.
 export const PATH_CONSENT_PARENT_ASKS_ENV = "GENTLE_PI_PATH_CONSENT_PARENT_ASKS";
+// Folders the desktop host writes for the agent to read, such as T3 Code's browser
+// screenshots, as a JSON array of absolute paths. Read-only tools only; children
+// inherit it with the rest of the host environment.
+export const HOST_READ_ROOTS_ENV = "GENTLE_SHELL_HOST_READ_ROOTS";
 /** The title of the outside-path confirmation; the runner relays it for background children too. */
 export const PATH_CONSENT_TITLE = "Allow access outside the session worktree?";
 const READ_ONLY_PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -229,7 +233,20 @@ function inheritedPaths(env: NodeJS.ProcessEnv, key: string): string[] {
 	} catch { return []; }
 }
 
+function hostReadRoots(env: NodeJS.ProcessEnv): string[] {
+	try {
+		const paths: unknown = JSON.parse(env[HOST_READ_ROOTS_ENV] ?? "[]");
+		if (!Array.isArray(paths)) return [];
+		return paths.flatMap((path) => {
+			if (typeof path !== "string" || !isAbsolute(path)) return [];
+			// One root that cannot be resolved, such as a symlink loop, leaves the others usable.
+			try { return [canonicalizePath(path)]; } catch { return []; }
+		});
+	} catch { return []; }
+}
+
 export function isGrantedPathTarget(manager: object | undefined, env: NodeJS.ProcessEnv, toolName: string, target: string): boolean {
+	if (isReadOnlyPathTool(toolName) && hostReadRoots(env).some(root => isWithinPath(root, target))) return true;
 	const grant = currentGrant(manager);
 	if (grant?.targets.has(target) || inheritedPaths(env, PATH_CONSENT_TARGETS_ENV).includes(target)) return true;
 	if (inheritedPaths(env, PATH_CONSENT_ROOTS_ENV).some(root => isWithinPath(root, target))) return true;

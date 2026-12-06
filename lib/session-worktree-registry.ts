@@ -207,3 +207,47 @@ export class SessionWorktreeRegistry {
 		return [...roots];
 	}
 }
+
+export type WorktreeLister = (cwd: string) => string[] | undefined;
+
+export function listCloneWorktreesWithGit(cwd: string, run: typeof execFileSync = execFileSync): string[] | undefined {
+	try {
+		const output = String(run("git", ["--no-optional-locks", "-C", cwd, "worktree", "list", "--porcelain"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, env: worktreeGitEnvironment() }));
+		return output.split(/\r?\n/).filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length));
+	} catch {
+		return undefined;
+	}
+}
+
+const WORKTREE_ADD = /\bworktree\s+add\b/;
+
+// A worktree that appears in the session's clone while one of its own bash commands
+// runs `git worktree add` is the session's, like one it registers explicitly. The
+// clone's worktrees are listed before and after that command; nothing else is adopted.
+export class CreatedWorktreeWatcher {
+	private readonly before = new Map<string, Set<string>>();
+	private readonly list: WorktreeLister;
+
+	constructor(list: WorktreeLister = listCloneWorktreesWithGit) {
+		this.list = list;
+	}
+
+	note(toolCallId: string, command: string, cwd: string): void {
+		if (!WORKTREE_ADD.test(command)) return;
+		const existing = this.list(cwd);
+		if (existing) this.before.set(toolCallId, new Set(existing));
+	}
+
+	adopt(toolCallId: string, cwd: string, registry: SessionWorktreeRegistry | undefined): string[] {
+		const existing = this.before.get(toolCallId);
+		this.before.delete(toolCallId);
+		if (!existing || !registry) return [];
+		const adopted: string[] = [];
+		for (const path of this.list(cwd) ?? []) {
+			if (existing.has(path)) continue;
+			try { adopted.push(registry.register(path, "bash:git-worktree-add")); }
+			catch { /* Another clone, or a session that ended meanwhile, keeps it unregistered. */ }
+		}
+		return adopted;
+	}
+}

@@ -25,7 +25,7 @@ import { changeDirectoryInsideRoot, loadFileDiff, repositoryGitDirectories, runF
 import { DESKTOP_CHANGES_SERVICE_CHANNEL, DESKTOP_CHANGES_SERVICE_SCHEMA, projectDesktopChanges, projectDesktopDiff, type DesktopChangesService } from "../lib/desktop-rpc-changes.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { windowsProcessTreeKiller, type ProcessTreeKiller } from "../lib/native-review-cli.ts";
-import { SessionWorktreeRegistry, resolveSessionWorktree, worktreeGitEnvironment, type WorktreeResolver, type WorktreeIdentity } from "../lib/session-worktree-registry.ts";
+import { CreatedWorktreeWatcher, SessionWorktreeRegistry, resolveSessionWorktree, worktreeGitEnvironment, type WorktreeResolver, type WorktreeIdentity } from "../lib/session-worktree-registry.ts";
 import { CARD_STYLE, CARD_TONE, cardStyle, panelHeaderRow, renderCard, setCardStyle, type Card, type CardTheme } from "../lib/shell-card.ts";
 import { resolveCardStyle, writeCardStyle } from "../lib/card-style-policy.ts";
 import { CARD_CONTENT, resolveCardContent, setCardContent, writeCardContent } from "../lib/card-content-policy.ts";
@@ -2693,6 +2693,22 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			trackChangeRefresh(refreshChanges(ctx));
 			return { content: [{ type: "text", text: `Registered session worktree: ${root}` }], details: { root, sessionId: registry.sessionId } };
 		},
+	});
+	// A worktree the session's own bash command adds is the session's, so the path
+	// fence lets the agent work in it without asking (lib/session-worktree-registry.ts).
+	const createdWorktrees = new CreatedWorktreeWatcher();
+	pi.on("tool_call", (event, ctx) => {
+		const command = (event.input as { command?: unknown } | undefined)?.command;
+		if (event.toolName !== "bash" || typeof command !== "string") return undefined;
+		try { createdWorktrees.note(event.toolCallId, command, ctx.cwd); } catch { /* Watching never blocks a tool call. */ }
+		return undefined;
+	});
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "bash") return undefined;
+		const current = registry?.sessionId === ctx.sessionManager.getSessionId() ? registry : undefined;
+		try { if (createdWorktrees.adopt(event.toolCallId, ctx.cwd, current).length > 0) trackChangeRefresh(refreshChanges(ctx)); }
+		catch { /* Adoption never changes a tool result. */ }
+		return undefined;
 	});
 	pi.on("session_start", async (_event, ctx) => {
 		changesIdle?.dispose();

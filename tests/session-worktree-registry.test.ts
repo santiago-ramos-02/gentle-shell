@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { SessionWorktreeRegistry, clearSessionWorktreeMemo, memoizeWorktreeResolver, resolveSessionWorktree, resolveSessionWorktreeWithGit, SESSION_WORKTREE_ENTRY, nativeRootSpelling, toolWorktreePath, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
+import { CreatedWorktreeWatcher, SessionWorktreeRegistry, clearSessionWorktreeMemo, memoizeWorktreeResolver, resolveSessionWorktree, resolveSessionWorktreeWithGit, SESSION_WORKTREE_ENTRY, nativeRootSpelling, toolWorktreePath, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 import { sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 
 // All Git and session writes belong to unique fixtures, never the live clone.
@@ -340,4 +340,28 @@ test("Windows root spelling accepts forward slashes as the native separator only
 	// POSIX spelling is untouched; a backslash is an ordinary filename character there.
 	assert.equal(nativeRootSpelling("/srv/repo", "linux"), "/srv/repo");
 	assert.equal(nativeRootSpelling("/srv/re\\po", "darwin"), "/srv/re\\po");
+});
+
+test("a worktree a bash command adds to the session's clone becomes a session worktree; existing ones and other clones do not", (t) => {
+	const { dir, main, other } = fixture(t);
+	const { session, registry } = host(main);
+	const sessionRegistry = registry();
+	sessionRegistry.start();
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+	const git = (cwd: string, args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+	const watcher = new CreatedWorktreeWatcher();
+	const slice = join(dir, "slice");
+	watcher.note("call-1", `R=${dir}; git worktree add -q $R/slice -b slice`, main);
+	git(main, ["worktree", "add", "-q", "-b", "slice", slice]);
+	git(other, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Fixture"]);
+	git(other, ["worktree", "add", "-q", "-b", "elsewhere", join(dir, "elsewhere")]);
+	assert.deepEqual(watcher.adopt("call-1", main, sessionRegistry), [realpathSync(slice)]);
+	assert.ok(sessionRegistry.roots().includes(realpathSync(slice)));
+	assert.ok(!sessionRegistry.roots().includes(join(dir, "linked")), "a worktree that existed before the command stays unregistered");
+	assert.ok(session.getEntries().some((entry) => entry.type === "custom" && (entry as { data?: { evidence?: string } }).data?.evidence === "bash:git-worktree-add"));
+
+	watcher.note("call-2", "git status", main);
+	git(main, ["worktree", "add", "-q", "-b", "quiet", join(dir, "quiet")]);
+	assert.deepEqual(watcher.adopt("call-2", main, sessionRegistry), [], "only a command that adds a worktree is watched");
+	assert.deepEqual(watcher.adopt("unknown", main, sessionRegistry), []);
 });

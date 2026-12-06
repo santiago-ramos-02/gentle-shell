@@ -10,7 +10,7 @@ import { Type } from "typebox";
 import { createChildContextExtension } from "../extensions/child-context.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
-import { hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_READ_ROOTS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
+import { HOST_READ_ROOTS_ENV, hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_READ_ROOTS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 
@@ -361,6 +361,19 @@ test("a primary session ignores handed-over read roots (#3633)", async t => {
 	const f = fixture(t, { env: { [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir]) } });
 	assert.deepEqual(await f.call("read", { path: outside }), declined);
 	assert.deepEqual(f.prompts, [prompt("read", outside)]);
+});
+
+test("the host's read roots, such as T3 Code's browser screenshots, are read without asking in the session and its children; writes and other paths still ask", async t => {
+	const roots = { [HOST_READ_ROOTS_ENV]: JSON.stringify([outsideDir, "relative", 7]) };
+	for (const env of [roots, { ...roots, GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" }]) {
+		const f = fixture(t, { env });
+		for (const tool of ["read", "grep", "find", "ls"]) assert.equal(await f.call(tool, { path: outside }), undefined, tool);
+		const beside = `${outsideDir}-neighbor`;
+		assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), declined);
+		assert.deepEqual(await f.call("read", { path: beside }), declined);
+		assert.deepEqual(await f.call("read", { path: join(parse(outside).root, "relative") }), declined);
+		assert.deepEqual(f.prompts, [prompt("write", outside), prompt("read", beside), prompt("read", join(parse(outside).root, "relative"))]);
+	}
 });
 
 // #3612 S3: the exact targets the human approved in the parent and the repository

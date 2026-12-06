@@ -181,7 +181,7 @@ Changes shows the **current Git state** — working tree against HEAD, untracked
 
 ### What appears in Changes
 
-- One group per root: the session cwd's repository, worktrees registered with `session_worktree_register` or launched for subagents, and independent repositories of authorized foreign subagents. Captured write/edit evidence only tells Changes which roots exist; Git supplies the file inventory, with the dependency-backup exception below.
+- One group per root: the session cwd's repository, worktrees registered with `session_worktree_register`, added by the session's own `git worktree add`, or launched for subagents, and independent repositories of authorized foreign subagents. Captured write/edit evidence only tells Changes which roots exist; Git supplies the file inventory, with the dependency-backup exception below.
 - Committed work disappears because Git no longer reports it; a removed worktree disappears because its directory is gone; a root whose Git fails or times out is omitted while the others stay.
 - Each group header shows that root's branch, `no commits yet` for an unborn branch, or `detached` for a real detached HEAD.
 - Edits from your editor, shell commands, or other tools appear too: Changes reflects Git, not attribution.
