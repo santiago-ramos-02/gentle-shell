@@ -34,7 +34,7 @@ function blankHeredocs(command        )         {
 }
 
 /** Keep quoted arguments intact so harmless prose is never treated as a command. */
-function tokenize(command        , blank = true)          {
+export function tokenize(command        , blank = true)          {
 	const tokens          = [];
 	if (blank) command = blankHeredocs(command);
 	const pattern = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s;&|()'"\\])+|&&|\|\||[;&|()\n]/g;
@@ -81,17 +81,19 @@ const WRAPPERS = ["env", "sudo", "command", "exec", "nohup", "timeout", "xargs"]
 const RESERVED_WORDS = new Set(["then", "else", "elif", "do", "{", "!", "if", "while", "until"]);
 
 /** Index of the executable token after reserved words, assignments and familiar wrappers. */
-function headCursor(segment                  )         {
+export function headCursor(segment                  , onAssignment                         , onWrapper                         )         {
 	let cursor = 0;
 	while (cursor < segment.length && segment[cursor].raw === segment[cursor].value && RESERVED_WORDS.has(segment[cursor].value)) cursor++;
 	while (cursor < segment.length) {
 		const value = segment[cursor].value;
 		if (/^[A-Za-z_][A-Za-z_0-9]*=/.test(value)) {
+			onAssignment?.(segment[cursor]);
 			cursor++;
 			continue;
 		}
 		const name = executable(value);
 		if (!WRAPPERS.includes(name)) break;
+		onWrapper?.(name);
 		cursor++;
 		while (cursor < segment.length && segment[cursor].value.startsWith("-")) {
 			const flag = segment[cursor++].value;
