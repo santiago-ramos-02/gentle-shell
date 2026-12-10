@@ -90,6 +90,10 @@ export const PATH_CONSENT_ROOTS_ENV = "GENTLE_PI_PATH_CONSENT_ROOTS";
 // #3612: set by a launching parent with an interactive UI, which relays the
 // child's outside-path confirmation to the human, in task and background mode.
 export const PATH_CONSENT_PARENT_ASKS_ENV = "GENTLE_PI_PATH_CONSENT_PARENT_ASKS";
+// T3 fork: set by T3 Code on every Pi session it launches. In Full access the user
+// already allowed writes anywhere, so the outside-worktree question is not asked.
+export const T3_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
+export const isT3FullAccess = (env: NodeJS.ProcessEnv): boolean => env[T3_RUNTIME_MODE_ENV] === "full-access";
 /** The title of the outside-path confirmation; the runner relays it for background children too. */
 export const PATH_CONSENT_TITLE = "Allow access outside the session worktree?";
 

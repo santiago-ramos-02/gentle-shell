@@ -8,7 +8,7 @@ import { runToolCall, type RunToolCallOptions } from "@earendil-works/pi-agent-c
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
+import { isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV, T3_RUNTIME_MODE_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 import { PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
@@ -207,6 +207,25 @@ test("a child reads the Super Yolo flag only at startup; setting it later grants
 	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), declined);
 	assert.deepEqual(f.prompts, [prompt("write", outside)]);
 });
+
+// T3 fork: a thread in T3's Full access mode already granted outside writes; secrets stay denied.
+for (const child of [false, true]) {
+	test(`T3 Full access: a ${child ? "child process" : "primary session"} writes outside without asking, but secrets stay denied`, async t => {
+		const f = fixture(t, { env: { [T3_RUNTIME_MODE_ENV]: "full-access", ...child ? { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" } : {} } });
+		for (const [tool, input] of inputs(outside)) assert.equal(await f.call(tool, input), undefined, tool);
+		const secret = join(outsideDir, ".en" + "v");
+		assert.deepEqual(await f.call("write", { path: secret, content: "fixture" }), sensitiveBlock(secret));
+		assert.deepEqual(f.prompts, []);
+	});
+}
+
+for (const mode of ["approval-required", "auto-accept-edits"] as const) {
+	test(`T3 ${mode}: writing outside still asks`, async t => {
+		const f = fixture(t, { env: { [T3_RUNTIME_MODE_ENV]: mode } });
+		assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), declined);
+		assert.deepEqual(f.prompts, [prompt("write", outside)]);
+	});
+}
 
 test("an in-process subagent of a Super Yolo session writes outside and runs a guarded command without asking, but secrets stay denied (S2, S3)", async t => {
 	const f = fixture(t, { mode: "super-yolo" });

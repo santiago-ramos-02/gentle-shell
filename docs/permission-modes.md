@@ -8,7 +8,7 @@ Use **Normal**, **Auto**, **YOLO**, or **Super Yolo** for the current primary se
 
 A subagent's question about writing an outside target reaches you as a dialog when the launching session has an interactive UI, in `task` and `background` mode alike; the subagent waits for your answer while the orchestrator keeps working. When no human can answer (the launching session has no UI), the subagent is refused at once with a reason that says so: approve the path in the launching session first, or launch the subagent with access to it. A "no" from you still reads "blocked the path access because it was not confirmed."
 
-The OS temp directory (session `TMPDIR`, `/tmp`, or `/var/tmp`) does not need this consent. Sensitive paths still deny first, for reads too. In Auto, a confirmed access still goes through the classifier. Super Yolo waives these prompts, also in the subagents of a Super Yolo session; it does not override hard denials.
+The OS temp directory (session `TMPDIR`, `/tmp`, or `/var/tmp`) does not need this consent. Sensitive paths still deny first, for reads too. In Auto, a confirmed access still goes through the classifier. Super Yolo waives these prompts, also in the subagents of a Super Yolo session; it does not override hard denials. A session T3 Code starts in its **Full access** mode does not ask either, nor do its subagents; sensitive paths still deny.
 
 This is a consent check, not a filesystem sandbox. It does not inspect every file inside a search target, and it does not cover `bash` or custom tools.
 

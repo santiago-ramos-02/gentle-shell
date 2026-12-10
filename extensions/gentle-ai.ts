@@ -37,7 +37,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isT3FullAccess, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -13460,7 +13460,7 @@ function createGentleAiExtensionForTesting(
 			catch { return { block: true, reason: "Auto permission checking failed. This action was not run; do not bypass the check." }; }
 		};
 		// Read-only path tools never ask, in any mode or agent; only write and edit outside the worktree do.
-		if (!superYoloActive && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
+		if (!superYoloActive && !isT3FullAccess(permissionEnvironment) && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
 			const path = toolWorktreePath(event.toolName, event.input);
 			if (path !== undefined) return confirmOutsidePath(event.toolName, event.input, path, ctx, gate, settledMode === "auto");
 		}
