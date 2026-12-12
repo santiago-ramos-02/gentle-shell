@@ -821,3 +821,22 @@ export function writeJsonFileAtomicallySync(path        , text        )       {
 export function writeProfilesFileSync(path        , file                   )       {
 	writeJsonFileAtomicallySync(path, serializeProfilesFile(file));
 }
+
+/**
+ * Read-merge-write (#3739): applies `mutate` to the store as it is on disk right
+ * now, not to a copy loaded earlier, so changes another session saved to other
+ * profiles survive. A missing store reads as empty; an invalid one is never
+ * overwritten. A mutation that throws writes nothing. Returns the written file.
+ */
+export function updateProfilesFile(
+	path        ,
+	mutate                                                   ,
+)                    {
+	const read = readProfilesFileResult(path);
+	if (read.status === "invalid") {
+		throw new Error(`${path} is invalid JSON or not a profiles file; it was left unchanged.`);
+	}
+	const next = mutate(read.status === "valid" ? read.file : emptyProfilesFile());
+	writeProfilesFileSync(path, next);
+	return next;
+}
