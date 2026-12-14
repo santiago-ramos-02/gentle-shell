@@ -30,6 +30,7 @@ const sources = [
 	"agent-home",
 	"gentle-shell-bundled",
 	"session-worktree-registry",
+	"rpc-host",
 	"command-rules",
 	"destructive-command-guard",
 ];
