@@ -62,6 +62,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	rm,
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -111,6 +112,7 @@ import {
 	createProfile,
 	deleteProfile,
 	duplicateProfile,
+	emptyProfilesFile,
 	formatOrchestratorSelection,
 	formatRoutingRow,
 	isProfileOrchestratorKey,
@@ -155,6 +157,7 @@ import {
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
 import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
+import { clearSessionProfileDrafts, sessionProfileDrafts, type ProfileBaseline, type ProfileDraftValues, type SessionProfileDraft } from "../lib/session-profile-drafts.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
@@ -3218,11 +3221,20 @@ function writeModelConfig(cwd: string, config: AgentModelConfig): void {
 	writeFileSync(path, `${JSON.stringify(cleaned, null, 2)}\n`);
 }
 
-async function writeModelConfigAsync(cwd: string, config: AgentModelConfig): Promise<void> {
+async function writeModelConfigAsync(cwd: string, config: AgentModelConfig, createOnly = false): Promise<void> {
 	const path = modelConfigPath(cwd);
 	await mkdir(dirname(path), { recursive: true });
 	const cleaned = normalizeModelConfig(config) ?? {};
-	await writeFile(path, `${JSON.stringify(cleaned, null, 2)}\n`);
+	const bytes = `${JSON.stringify(cleaned, null, 2)}\n`;
+	if (!createOnly) return writeFile(path, bytes);
+	// Create only if absent (#3851). Any failure other than EEXIST means `wx`
+	// created the file, so it is ours to remove; EEXIST is another writer's file.
+	try {
+		await writeFile(path, bytes, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") await rm(path, { force: true });
+		throw error;
+	}
 }
 
 function parseModelExport(value: unknown): AgentModelConfig | undefined {
@@ -3476,6 +3488,16 @@ function readGlobalEffectiveModelConfig(cwd: string): AgentModelConfig {
 		if (entry) effective[agent.name] = entry;
 	}
 	return effective;
+}
+
+/** Whether this session runs a profile it bound through Enter (Use in this session). */
+function sessionBoundThroughEnter(ctx: ExtensionContext, authorityAvailable: boolean): boolean {
+	if (!authorityAvailable) return true;
+	return resolveSessionProfile({
+		sessionId: ctx.sessionManager?.getSessionId?.(),
+		cwd: ctx.sessionManager?.getCwd?.() ?? ctx.cwd,
+		configHome: gentleAiConfigHome(),
+	}).kind === "explicit";
 }
 
 /**
@@ -4220,7 +4242,7 @@ const ROUTING_TABLE_SHORT_BUTTONS: Partial<Record<RoutingTableButton, string>> =
  * The key hints in display order, each with a keep priority (lower stays
  * longer): narrow terminals drop whole hints instead of cutting one in half.
  */
-const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
+const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number; requiresDifference?: true }> = [
 	{ text: "←→ profile", keep: 5 },
 	{ text: "↑↓ agent", keep: 6 },
 	{ text: "enter model", keep: 1 },
@@ -4232,6 +4254,9 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
 	// terminals instead of displacing a hint the screen relies on.
 	{ text: "w mode", keep: 7.25 },
 	{ text: "s save", keep: 3 },
+	// Revert only shows with unsaved edits; like `w mode` it yields before the
+	// navigation and editing hints the screen relies on.
+	{ text: "r revert", keep: 7.5, requiresDifference: true },
 	{ text: "u use", keep: 7 },
 	{ text: "d default", keep: 8 },
 	{ text: "n new", keep: 10 },
@@ -4260,46 +4285,19 @@ type RoutingTableAction =
 	| { type: "pin"; source: ProfilePinSource; name: string }
 	| { type: "close" };
 
-/**
- * `saveFirst` asks the loop to write the draft into the shown profile before
- * running the action (the "Save and switch" answer). `draft` carries unsaved
- * edits across actions that keep the same profile on screen (rename, pin, a
- * declined delete), so managing a profile never throws away what you typed.
- */
 type RoutingTableResult = RoutingTableAction & {
+	/** Save before creating or duplicating a profile ("Save and switch"). */
 	saveFirst?: AgentModelConfig;
-	draft?: AgentModelConfig;
-	/** The mode draft riding with a switch-save so a tab change commits it too. */
 	saveFirstMode?: OrchestratorMode;
-	/** The unsaved mode draft carried across a reopen that keeps the routing draft (custom prompt). */
-	modeDraft?: OrchestratorMode;
-	/** The Controlled Engineering draft, carried exactly like the two mode fields above. */
 	saveFirstControlledEngineering?: boolean;
-	controlledEngineeringDraft?: boolean;
+	/** Null explicitly discards the draft, on revert or in the create/duplicate prompt. */
+	editorDraft?: ProfileDraftValues | null;
 };
 
 type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-discard" | "switch-stay";
 
-/**
- * What the screen needs to show another profile without closing: the store
- * after an optional save, fresh scope state, and the footer line. `error`
- * means the save failed and the shown profile stays, edits intact; `refreshed`
- * is a save refused because another session changed the profile: the screen
- * shows its saved values with this screen's own edits on top (#3739 S4).
- */
-type RoutingProfileSwitch =
-	| { file: AgentProfilesFile; sessionBoundName?: string; sessionBoundSnapshot?: boolean; pinWinner?: string; notices: string[]; feedback: string }
-	| {
-		error: string;
-		refreshed?: { file: AgentProfilesFile; draft: AgentModelConfig; modeDraft?: OrchestratorMode; controlledEngineeringDraft?: boolean };
-	};
-
-/**
- * Switches the shown profile in place. Closing the overlay and reopening it on
- * the next tab let the terminal paint the screen beneath for a frame (and wait
- * on the async model catalog before the new frame), which is the tab flicker.
- */
-type RoutingProfileSwitcher = (name: string, saveFirst?: AgentModelConfig, saveFirstMode?: OrchestratorMode, saveFirstControlledEngineering?: boolean) => RoutingProfileSwitch;
+/** Switch or revert tabs in place; an error string leaves the current view and draft intact. */
+type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues | null) => RoutingTablePanelRequest | string;
 
 type RoutingTableMouseAction =
 	| { kind: "tab"; name: string }
@@ -4415,7 +4413,6 @@ class RoutingTablePanel implements OverlayComponent {
 	private effortCursor = 0;
 	private menuCursor = 0;
 	private hovered: string | undefined;
-	private escArmed = false;
 	private feedback: string | undefined;
 	private completed = false;
 	private hitRegions: RoutingHitRegion[] = [];
@@ -4423,6 +4420,7 @@ class RoutingTablePanel implements OverlayComponent {
 	private newColumn = 0;
 	private draft: AgentModelConfig;
 	private stored: AgentModelConfig;
+	private recreateProfile: boolean;
 	/** The shown profile's committed and drafted orchestrator workflow; `w` drafts, a commit lands it. */
 	private committedMode: OrchestratorMode;
 	private modeDraft: OrchestratorMode;
@@ -4465,8 +4463,7 @@ class RoutingTablePanel implements OverlayComponent {
 			notices?: string[];
 			switchProfile?: RoutingProfileSwitcher;
 			fallbacks?: RoutingFallbacks;
-			modeDraft?: OrchestratorMode;
-			controlledEngineeringDraft?: boolean;
+			retainedDraft?: SessionProfileDraft;
 		} = {},
 	) {
 		this.switchProfile = options.switchProfile;
@@ -4477,14 +4474,15 @@ class RoutingTablePanel implements OverlayComponent {
 		this.file = options.file ?? bootstrapProfilesFile(cloneModelConfig(draft));
 		const names = Object.keys(this.file.profiles);
 		this.profileName = hasOwnProfile(this.file.profiles, profileName) ? profileName : (names[0] ?? profileName);
-		this.stored = cloneModelConfig(normalizeModelConfig(this.file.profiles[this.profileName]) ?? {});
-		this.draft = cloneModelConfig(draft);
-		const workflow = readProfileWorkflow(this.file, this.profileName);
+		const retained = options.retainedDraft;
+		this.recreateProfile = retained !== undefined && retained.baseline.revision === undefined;
+		this.stored = retained?.baseline.config ?? cloneModelConfig(normalizeModelConfig(this.file.profiles[this.profileName]) ?? {});
+		this.draft = cloneModelConfig(retained?.config ?? draft);
+		const workflow = retained?.baseline.workflow ?? readProfileWorkflow(this.file, this.profileName);
 		this.committedMode = workflow.orchestratorMode;
 		this.committedControlled = workflow.controlledEngineering === true;
-		// A carried draft keeps its unsaved mode across the reopen; a fresh open starts at the committed mode.
-		this.modeDraft = options.modeDraft ?? this.committedMode;
-		this.controlledDraft = options.controlledEngineeringDraft ?? this.committedControlled;
+		this.modeDraft = retained?.orchestratorMode ?? this.committedMode;
+		this.controlledDraft = retained?.controlledEngineering ?? this.committedControlled;
 		this.agents = [...agents];
 		this.rows = [PROFILE_ORCHESTRATOR_KEY, ROUTING_ALL_ROW, ...agents];
 		// The control entries of the old panel (keep current, custom id) are not
@@ -4519,7 +4517,8 @@ class RoutingTablePanel implements OverlayComponent {
 		// The drafted orchestrator mode is one unsaved change, like a routing edit.
 		if (this.modeDraft !== this.committedMode) count += 1;
 		if (this.controlledDraft !== this.committedControlled) count += 1;
-		return count;
+		// Even an empty draft is unsaved if Save must recreate its deleted profile.
+		return count || (this.recreateProfile ? 1 : 0);
 	}
 
 	private isEdited(key: string, field: "model" | "thinking" | "tier"): boolean {
@@ -4638,54 +4637,46 @@ class RoutingTablePanel implements OverlayComponent {
 
 	private finish(result: RoutingTableResult): void {
 		if (this.completed) return;
+		const draft = { config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft };
 		if (result.type === "load" && this.switchProfile) {
-			this.showProfile(result.name, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering);
+			const next = this.switchProfile(result.name, result.editorDraft === null ? null : draft);
+			if (typeof next === "string") this.say(next);
+			else this.showProfile(result.name, next);
 			return;
 		}
 		this.completed = true;
-		this.done(result);
+		this.done({ ...result, editorDraft: result.editorDraft === null ? null : draft });
 	}
 
 	/** Replaces the shown profile on this same screen, as a fresh open on that tab would. */
-	private showProfile(name: string, saveFirst?: AgentModelConfig, saveFirstMode?: OrchestratorMode, saveFirstControlledEngineering?: boolean): void {
-		const next = this.switchProfile!(name, saveFirst, saveFirstMode, saveFirstControlledEngineering);
+	private showProfile(name: string, next: RoutingTablePanelRequest): void {
 		this.closeOverlay();
-		if ("error" in next) {
-			if (next.refreshed) {
-				const { file, draft, modeDraft, controlledEngineeringDraft } = next.refreshed;
-				this.loadProfile(file, this.profileName, draft, modeDraft, controlledEngineeringDraft);
-			}
-			this.say(next.error);
-			return;
-		}
-		this.loadProfile(next.file, name);
+		this.loadProfile(next.file, name, next.config, next.retainedDraft);
 		this.sessionBoundName = next.sessionBoundName;
 		this.sessionBoundSnapshot = next.sessionBoundSnapshot === true;
 		this.pinWinner = next.pinWinner;
-		this.notices = next.notices;
+		this.notices = next.notices ?? [];
 		this.target = PROFILE_ORCHESTRATOR_KEY;
 		this.cursor = 0;
 		this.hovered = undefined;
 		this.feedback = next.feedback;
-		this.escArmed = false;
 	}
 
-	/** Shows `name` as `file` holds it, with a carried draft on top when given. */
-	private loadProfile(file: AgentProfilesFile, name: string, draft?: AgentModelConfig, modeDraft?: OrchestratorMode, controlledDraft?: boolean): void {
+	private loadProfile(file: AgentProfilesFile, name: string, config: AgentModelConfig, draft?: SessionProfileDraft): void {
 		this.file = file;
-		this.profileName = hasOwnProfile(this.file.profiles, name) ? name : (this.profileNames()[0] ?? name);
-		this.stored = cloneModelConfig(normalizeModelConfig(this.file.profiles[this.profileName]) ?? {});
-		this.draft = cloneModelConfig(draft ?? this.stored);
-		const workflow = readProfileWorkflow(this.file, this.profileName);
+		this.profileName = name;
+		this.recreateProfile = draft !== undefined && draft.baseline.revision === undefined;
+		this.stored = draft?.baseline.config ?? cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
+		this.draft = cloneModelConfig(draft?.config ?? config);
+		const workflow = draft?.baseline.workflow ?? readProfileWorkflow(file, name);
 		this.committedMode = workflow.orchestratorMode;
-		this.modeDraft = modeDraft ?? this.committedMode;
+		this.modeDraft = draft?.orchestratorMode ?? this.committedMode;
 		this.committedControlled = workflow.controlledEngineering === true;
-		this.controlledDraft = controlledDraft ?? this.committedControlled;
+		this.controlledDraft = draft?.controlledEngineering ?? this.committedControlled;
 	}
 
 	private say(message: string): void {
 		this.feedback = message;
-		this.escArmed = false;
 	}
 
 	private closeOverlay(): void {
@@ -4789,7 +4780,7 @@ class RoutingTablePanel implements OverlayComponent {
 		return { lines, width, top: 4, left: Math.max(0, Math.floor((inner - width) / 2)) };
 	}
 
-	/** Leaving this profile with unsaved edits asks first; nothing is lost in silence. */
+	/** Creating or duplicating still offers to save or discard the current edits first. */
 	private leave(result: RoutingTableResult): void {
 		if (this.changeCount() === 0) {
 			this.finish(result);
@@ -4799,9 +4790,18 @@ class RoutingTablePanel implements OverlayComponent {
 		this.overlay = "switch";
 	}
 
+	private canRevert(): boolean {
+		// A draft of a deleted profile has no saved definition to revert to.
+		return !this.recreateProfile && hasOwnProfile(this.file.profiles, this.profileName) && profileDraftDiffers(
+			{ config: this.draft, orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft },
+			this.file.profiles[this.profileName],
+			readProfileWorkflow(this.file, this.profileName),
+		);
+	}
+
 	private switchTab(name: string): void {
 		if (name === this.profileName) return;
-		this.leave({ type: "load", name });
+		this.finish({ type: "load", name });
 	}
 
 	private switchBy(delta: number): void {
@@ -4882,7 +4882,7 @@ class RoutingTablePanel implements OverlayComponent {
 			return;
 		}
 		if (option === ROUTING_CUSTOM_MODEL) {
-			this.finish({ type: "custom", target: this.target, config: cloneModelConfig(this.draft), modeDraft: this.modeDraft, controlledEngineeringDraft: this.controlledDraft });
+			this.finish({ type: "custom", target: this.target, config: cloneModelConfig(this.draft) });
 			return;
 		}
 		const model = option === this.inheritLabel(this.target) ? undefined : option;
@@ -4936,10 +4936,9 @@ class RoutingTablePanel implements OverlayComponent {
 
 	private runMenuItem(id: string): void {
 		const name = this.profileName;
-		const draft = cloneModelConfig(this.draft);
 		switch (id) {
 			case "rename":
-				this.finish({ type: "rename", name, draft });
+				this.finish({ type: "rename", name });
 				return;
 			case "duplicate":
 			case "new-copy":
@@ -4947,10 +4946,10 @@ class RoutingTablePanel implements OverlayComponent {
 				this.leave({ type: "duplicate", name });
 				return;
 			case "repo":
-				this.finish({ type: "pin", source: "local", name, draft });
+				this.finish({ type: "pin", source: "local", name });
 				return;
 			case "delete":
-				this.finish({ type: "delete", name, draft });
+				this.finish({ type: "delete", name });
 				return;
 			case "new-live":
 				this.closeOverlay();
@@ -4983,7 +4982,7 @@ class RoutingTablePanel implements OverlayComponent {
 				if (this.pending) this.finish({ ...this.pending, saveFirst: config, saveFirstMode: this.modeDraft, saveFirstControlledEngineering: this.controlledDraft });
 				return;
 			case "switch-discard":
-				if (this.pending) this.finish(this.pending);
+				if (this.pending) this.finish({ ...this.pending, editorDraft: null });
 				return;
 			case "switch-stay":
 				this.closeOverlay();
@@ -5022,16 +5021,7 @@ class RoutingTablePanel implements OverlayComponent {
 	}
 
 	private handleTableKey(data: string): void {
-		if (matchesKey(data, "escape")) {
-			if (this.changeCount() > 0 && !this.escArmed) {
-				this.feedback = "Unsaved changes. Press esc again to close without saving.";
-				this.escArmed = true;
-				return;
-			}
-			this.finish({ type: "close" });
-			return;
-		}
-		this.escArmed = false;
+		if (matchesKey(data, "escape")) return this.finish({ type: "close" });
 		if (matchesKey(data, "left")) return this.switchBy(-1);
 		if (matchesKey(data, "right")) return this.switchBy(1);
 		if (matchesKey(data, "up") || matchesKey(data, "k")) {
@@ -5050,6 +5040,7 @@ class RoutingTablePanel implements OverlayComponent {
 		if (matchesKey(data, "c")) return this.toggleControlledEngineering();
 		if (matchesKey(data, "a")) return this.setAllFast();
 		if (matchesKey(data, "s") || matchesKey(data, "ctrl+s")) return this.pressButton("save");
+		if (matchesKey(data, "r") && this.canRevert()) return this.finish({ type: "load", name: this.profileName, editorDraft: null });
 		if (matchesKey(data, "u")) return this.pressButton("use");
 		if (matchesKey(data, "d")) return this.pressButton("default");
 		if (matchesKey(data, "n")) return this.openMenu("new");
@@ -5426,9 +5417,8 @@ class RoutingTablePanel implements OverlayComponent {
 		lines.push(footer + " ".repeat(gap) + this.renderText(status, changes > 0 ? "edited" : "good"));
 		lines.push(this.renderText(this.fitHints(inner), "dim"));
 		const [first = "", second = ""] = this.wrapFeedback(inner);
-		const feedbackTone: PanelTone = this.escArmed ? "edited" : "muted";
-		lines.push(first ? this.renderText(first, feedbackTone) : "");
-		lines.push(second ? this.renderText(second, feedbackTone) : "");
+		lines.push(first ? this.renderText(first, "muted") : "");
+		lines.push(second ? this.renderText(second, "muted") : "");
 		return lines;
 	}
 
@@ -5445,14 +5435,16 @@ class RoutingTablePanel implements OverlayComponent {
 		const budget = inner - 1;
 		const chosen = new Set<number>();
 		let used = 0;
-		const byPriority = ROUTING_TABLE_HINTS.map((hint, index) => ({ ...hint, index })).sort((a, b) => a.keep - b.keep);
+		const canRevert = this.canRevert();
+		const hints = ROUTING_TABLE_HINTS.filter((hint) => !hint.requiresDifference || canRevert);
+		const byPriority = hints.map((hint, index) => ({ ...hint, index })).sort((a, b) => a.keep - b.keep);
 		for (const hint of byPriority) {
 			const cost = visibleWidth(hint.text) + (chosen.size > 0 ? 2 : 0);
 			if (used + cost > budget) continue;
 			chosen.add(hint.index);
 			used += cost;
 		}
-		return ` ${ROUTING_TABLE_HINTS.filter((_, index) => chosen.has(index)).map((hint) => hint.text).join("  ")}`;
+		return ` ${hints.filter((_, index) => chosen.has(index)).map((hint) => hint.text).join("  ")}`;
 	}
 
 	/**
@@ -5839,9 +5831,7 @@ interface RoutingTablePanelRequest {
 	name: string;
 	config: AgentModelConfig;
 	file: AgentProfilesFile;
-	/** An unsaved orchestrator mode draft carried across a reopen (custom prompt). */
-	modeDraft?: OrchestratorMode;
-	controlledEngineeringDraft?: boolean;
+	retainedDraft?: SessionProfileDraft;
 	sessionBoundName?: string;
 	sessionBoundSnapshot?: boolean;
 	pinWinner?: string;
@@ -5877,8 +5867,8 @@ function routingScreenNotices(
 	if (sessionBoundName !== undefined && !hasOwnProfile(file.profiles, sessionBoundName)) {
 		notices.push(`This session launches with "${sessionBoundName}", which is no longer in profiles.json; its launches keep that routing.`);
 	}
-	// The table shows the saved profile; the session's launches keep the routing
-	// they took at the freeze or the binding. Both sides compare role routes only.
+	// For plain bindings the table starts from saved routing; for snapshots it
+	// starts from the copy. The drift comparison uses role routes only.
 	const roleRoutes = (config: unknown) => JSON.stringify(Object.entries(normalizeModelConfig(config) ?? {})
 		.filter(([key]) => !isProfileOrchestratorKey(key)).sort(([a], [b]) => a.localeCompare(b)));
 	if (shownName === sessionBoundName && launchRouting !== undefined && hasOwnProfile(file.profiles, shownName)
@@ -5962,8 +5952,7 @@ async function showRoutingTablePanel(
 					notices: request.notices,
 					switchProfile: request.switchProfile,
 					fallbacks: fileRoutingFallbacks(gentleAiConfigHome()),
-					modeDraft: request.modeDraft,
-					controlledEngineeringDraft: request.controlledEngineeringDraft,
+					retainedDraft: request.retainedDraft,
 				},
 			);
 			const container = createNativeFullscreenInteraction({
@@ -6095,7 +6084,14 @@ interface ProfilesPanelReport {
 	 * store read right before the claim, after the confirmation (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
+	/** The profile edits to confirm independently of the global routing diff. */
+	draftSaveNotice?: string;
+	/** Saved-version apply only checks the revision; it does not mutate the definition. */
+	checkSavedProfile?: (current: AgentProfilesFile) => void;
+	hasDraft?: (name: string) => boolean;
 	selectedName?: string;
+	/** Set by apply-global only when the global apply completed; a declined, refused, or rolled-back apply leaves it unset. */
+	applied?: boolean;
 }
 
 /** A profile's saved state for conflict checks: routing digest plus workflow entry; undefined when absent (#3739). */
@@ -6104,19 +6100,22 @@ function profileRevision(file: AgentProfilesFile, name: string): string | undefi
 	return `${profileDefinitionDigest(file.profiles[name])}:${JSON.stringify(readProfileWorkflow(file, name))}`;
 }
 
-/** What a screen last saw of one profile: the revision a save is checked against and the base its draft was edited from (#3739). */
-interface ProfileBaseline {
-	revision: string | undefined;
-	config: AgentModelConfig;
-	workflow: ProfileWorkflow;
-}
-
 function profileBaseline(file: AgentProfilesFile, name: string): ProfileBaseline {
 	return {
 		revision: profileRevision(file, name),
 		config: cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {}),
 		workflow: readProfileWorkflow(file, name),
 	};
+}
+
+function profileDraftDiffers(
+	{ config, orchestratorMode, controlledEngineering }: ProfileDraftValues,
+	routing: AgentModelConfig,
+	workflow: ProfileBaseline["workflow"],
+): boolean {
+	return profileDefinitionDigest(config) !== profileDefinitionDigest(routing)
+		|| (orchestratorMode !== undefined && orchestratorMode !== workflow.orchestratorMode)
+		|| (controlledEngineering !== undefined && controlledEngineering !== (workflow.controlledEngineering === true));
 }
 
 /**
@@ -6148,7 +6147,7 @@ class ProfileChangedElsewhereError extends Error {
 	constructor(profile: string, current: AgentProfilesFile, edited = true) {
 		super(!hasOwnProfile(current.profiles, profile)
 			? edited
-				? `"${profile}" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.`
+				? `"${profile}" was deleted in another session. Your edits are still on screen; save to create it again.`
 				: `"${profile}" was deleted in another session. It is no longer on screen.`
 			: edited
 				? `"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`
@@ -6401,6 +6400,12 @@ async function runProfilesPanelAction(
 	file: AgentProfilesFile,
 	result: ProfileStoreAction,
 	report: ProfilesPanelReport = {},
+	// gentle-shell#3484: Save on the current default reuses this apply so new
+	// sessions read the edited routing. It never re-pins this repository and,
+	// when this session is bound through Enter, never moves its live orchestrator.
+	// `previousConfig` is the default's routing before the save: a failed apply
+	// restores that, never the edit the store already holds.
+	savedDefault: { keepLiveSession: boolean; previousConfig: AgentModelConfig | undefined } | undefined = undefined,
 ): Promise<AgentProfilesFile> {
 	switch (result.type) {
 		case "use-session": {
@@ -6484,23 +6489,28 @@ async function runProfilesPanelAction(
 			if (!hasOwnProfile(file.profiles, result.name)) return file;
 			const manager = ctx.sessionManager;
 			const sessionId = manager?.getSessionId?.();
-			const current = () => isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
+			const current = () => savedDefault?.keepLiveSession !== true && isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
 			// A pinned repository resolves its subagent routing from the profile at launch,
 			// so a global apply would move global state this repository never reads. When a
 			// pin wins, applying is repo-scoped: re-pin this clone and write no global
 			// routing, no materialized stores, and no orchestrator. The committed
 			// declaration is never rewritten behind a commit.
-			const pinResolution = resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() });
+			const pinResolution = savedDefault === undefined ? resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) : undefined;
 			if (pinResolution) {
 				const localPath = pinResolution.status.localPath;
 				let pinNote: string;
-				if (report.saveDraft) {
-					try {
-						file = updateProfilesFile(path, report.saveDraft);
-					} catch (error) {
-						ctx.ui.notify(`el Gentleman could not save profile "${result.name}": ${profilesErrorMessage(error)}`, "warning");
-						return file;
+				try {
+					if (report.saveDraft) file = updateProfilesFile(path, report.saveDraft);
+					else if (report.checkSavedProfile) {
+						const read = readProfilesFileResult(path);
+						if (read.status === "invalid") throw new Error(`${path} is invalid JSON or not a profiles file; it was left unchanged.`);
+						const current = read.status === "valid" ? read.file : emptyProfilesFile();
+						report.checkSavedProfile(current);
+						file = current;
 					}
+				} catch (error) {
+					ctx.ui.notify(`el Gentleman could not ${report.saveDraft ? "save" : "apply"} profile "${result.name}": ${profilesErrorMessage(error)}`, "warning");
+					return file;
 				}
 				try {
 					writeProfilePinSync(localPath, result.name);
@@ -6560,6 +6570,7 @@ async function runProfilesPanelAction(
 					replacedRoutes.push(`${name}: ${formatOrchestratorSelection(from)} → ${formatOrchestratorSelection(to)}`);
 				}
 			}
+			const draftSave = report.draftSaveNotice ?? "";
 			if (!hasAgentRoutes) {
 				// A genuinely empty profile and an orchestrator-only profile both wipe
 				// every materialized agent route, but they read very differently to the
@@ -6568,11 +6579,11 @@ async function runProfilesPanelAction(
 				const [confirmTitle, confirmMessage] = orchestratorEntry !== undefined
 					? [
 						"Apply orchestrator-only profile?",
-						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model. Continue?`,
+						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model.${draftSave} Continue?`,
 					]
 					: [
 						"Apply empty profile?",
-						`Profile "${result.name}" has no routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with an empty configuration and return every agent to inherit its default model. Continue?`,
+						`Profile "${result.name}" has no routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with an empty configuration and return every agent to inherit its default model.${draftSave} Continue?`,
 					];
 				const approved = await ctx.ui.confirm(confirmTitle, confirmMessage);
 				if (!approved) return file;
@@ -6591,13 +6602,9 @@ async function runProfilesPanelAction(
 				const orchestratorEffects = orchestratorEntry !== undefined
 					? ", set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model"
 					: "";
-				// A profile whose agent routes already match the effective current routing
-				// and that moves no orchestrator changes nothing: re-selecting the active
-				// profile or verifying state would otherwise train users to approve a
-				// dialog without reading it, weakening the guard on the destructive cases
-				// (issue #1683). Any routing change, any orchestrator change, or an
-				// unreadable routing authority (the diff above cannot prove a no-op)
-				// keeps the confirmation exactly as #1349/#1384 defined it.
+				// Skip confirmation for a matching clean apply (#1683), not for a draft
+				// save: even if global routing and the orchestrator match, saving changes
+				// the shared profile definition.
 				// `applyOrchestratorSettings` treats an entry without a model as "leave
 				// settings.json alone", so such an entry is a no-op too, not a change.
 				// The live session is a fourth surface: applying re-asserts the profile's
@@ -6624,24 +6631,25 @@ async function runProfilesPanelAction(
 						&& liveOrchestrator.model === orchestratorEntry.model
 						&& liveOrchestrator.thinking === orchestratorEntry.thinking;
 				})();
-				if (savedRouting.status === "valid" && replacedRoutes.length === 0 && clearedRoutes.length === 0 && addedRoutes.length === 0 && orchestratorUnchanged) {
-					ctx.ui.notify(
-						`Profile "${result.name}" already matches the current global routing${orchestratorEntry !== undefined ? " and orchestrator" : ""}; applying it changed nothing.`,
-						"info",
-					);
+				const changes = [...replacedRoutes, ...clearedRoutes, ...addedRoutes];
+				const routingUnchanged = savedRouting.status === "valid" && changes.length === 0 && orchestratorUnchanged;
+				const matchesRouting = `Profile "${result.name}" already matches the current global routing${orchestratorEntry !== undefined ? " and orchestrator" : ""}`;
+				if (routingUnchanged && !draftSave) {
+					ctx.ui.notify(`${matchesRouting}; applying it changed nothing.`, "info");
 				} else {
 					let confirmMessage: string;
-					if (savedRouting.status !== "valid") {
+					if (routingUnchanged) {
+						confirmMessage = `${matchesRouting}.`;
+					} else if (savedRouting.status !== "valid") {
 						const modelsPath = sanitizeTerminalText(modelConfigPath(ctx.cwd));
-						confirmMessage = `Profile "${result.name}" has agent routing entries, but the current global routing in ${modelsPath} could not be read, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}. Continue?`;
+						confirmMessage = `Profile "${result.name}" has agent routing entries, but the current global routing in ${modelsPath} could not be read, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}.`;
 					} else {
-						const changes = [...replacedRoutes, ...clearedRoutes, ...addedRoutes];
 						const changeSummary = changes.length > 0
 							? changes.join("; ")
 							: "its agent routes already match the current global routing";
-						confirmMessage = `Profile "${result.name}" has agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with this profile's routes: ${changeSummary}${orchestratorEffects}. Continue?`;
+						confirmMessage = `Profile "${result.name}" has agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with this profile's routes: ${changeSummary}${orchestratorEffects}.`;
 					}
-					const approved = await ctx.ui.confirm(`Apply profile "${result.name}"?`, confirmMessage);
+					const approved = await ctx.ui.confirm(`Apply profile "${result.name}"?`, `${confirmMessage}${draftSave} Continue?`);
 					if (!approved) return file;
 				}
 			}
@@ -6658,6 +6666,7 @@ async function runProfilesPanelAction(
 			try {
 				claimed = updateProfilesFile(path, (current) => {
 					beforeClaim = current;
+					report.checkSavedProfile?.(current);
 					return setActiveProfile(report.saveDraft ? report.saveDraft(current) : current, result.name);
 				});
 			} catch (error) {
@@ -6668,8 +6677,15 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			const previousActive = beforeClaim.active;
-			const previousActiveConfig =
-				previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
+			// Read the installed routing after confirmation, before any routing writes.
+			// A valid empty config owns the rollback just like a populated one (#3851).
+			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
+			const previousActiveConfig = savedDefault !== undefined
+				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
+				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
 					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
 					: undefined;
 			// Set only when the orchestrator write succeeded, so the revert knows it has
@@ -6681,7 +6697,7 @@ async function runProfilesPanelAction(
 				let restored = previousActiveConfig === undefined ? "" : "routing";
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
-						await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
+						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
@@ -6731,18 +6747,20 @@ async function runProfilesPanelAction(
 				);
 				return restoredFile;
 			};
-			try {
-				await writeModelConfigAsync(ctx.cwd, normalized);
-			} catch (error) {
-				ctx.ui.notify(
-					`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
-					"warning",
-				);
-				return revertClaim(false);
-			}
-			// models.json holds the profile as written; the padding with clear
-			// entries only drives materialization, so agents the profile omits
-			// return to inherit instead of keeping a previously materialized route.
+			const publishRouting = async () => {
+				try {
+					await writeModelConfigAsync(ctx.cwd, normalized, deferRouting);
+					return true;
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return false;
+				}
+			};
+			if (!deferRouting && !await publishRouting()) return revertClaim(false);
+			// Clear entries only drive materialization, not what goes into models.json.
 			let applyResult: { updated: number; skipped: number };
 			try {
 				applyResult = await applyModelConfigAsync(
@@ -6759,7 +6777,18 @@ async function runProfilesPanelAction(
 			let orchestratorNote = "";
 			if (orchestratorEntry !== undefined) {
 				const settingsPath = orchestratorSettingsPath();
-				const written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				// A failed write throws instead of reporting "invalid"; it must still roll
+				// back the routing already written, never escape the panel loop.
+				let written: ReturnType<typeof applyOrchestratorSettings>;
+				try {
+					written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(settingsPath)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return revertClaim(true);
+				}
 				if (written.status === "invalid") {
 					ctx.ui.notify(
 						`el Gentleman could not set the orchestrator from profile "${result.name}": ${sanitizeTerminalText(written.reason)}. ${sanitizeTerminalText(settingsPath)} was left unchanged.`,
@@ -6772,19 +6801,16 @@ async function runProfilesPanelAction(
 					orchestratorRollback = () => restoreOrchestratorSettings(settingsPath, previous);
 					orchestratorNote = `\nOrchestrator set to ${formatOrchestratorSelection(orchestratorEntry)} in ${sanitizeTerminalText(settingsPath)}.`;
 				}
-				// settings.json only governs future sessions. The session the user is
-				// sitting in keeps its model until told otherwise, which made a profile
-				// look applied while the orchestrator kept answering with the old one.
-				if (current()) {
-					if (orchestratorEntry.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
-					else {
-						setFrozenDefaultOrchestrator(sessionId, undefined);
-						live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
-					}
+			}
+			// A deferred models.json publishes last, so rollback never creates or deletes it.
+			if (deferRouting && !await publishRouting()) return revertClaim(true);
+			// settings.json only governs future sessions; switch the live model separately.
+			if (current()) {
+				if (orchestratorEntry?.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
+				else {
+					setFrozenDefaultOrchestrator(sessionId, undefined);
+					live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				}
-			} else if (current()) {
-				setFrozenDefaultOrchestrator(sessionId, undefined);
-				live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 			}
 			// A pin that does not resolve changes nothing at launch, so the global apply
 			// above is what governs this repository. Saying so keeps a broken pin from
@@ -6801,6 +6827,7 @@ async function runProfilesPanelAction(
 				].join("\n") + orchestratorNote + pinNote,
 				"info",
 			);
+			report.applied = true;
 			return claimed;
 		}
 		case "create": {
@@ -6858,7 +6885,12 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			try {
-				const next = updateProfilesFile(path, (current) => renameProfile(current, result.name, name));
+				const next = updateProfilesFile(path, (current) => {
+					if (name !== result.name && !hasOwnProfile(current.profiles, name) && report.hasDraft?.(name)) {
+						throw new Error(`"${name}" has an unsaved draft in this session.`);
+					}
+					return renameProfile(current, result.name, name);
+				});
 				followProfileFallbacks(path, result.name, name);
 				// A pin stores a name, so a rename that did not follow it would leave every
 				// pinned repository with a name the store no longer defines, which silently
@@ -7203,40 +7235,48 @@ async function openProfilesPanelLoop(
 		?? resolveCurrentProfileTarget(ctx.cwd, { status: "valid", file, drops: { droppedProfiles: [], droppedAgents: [], droppedActive: undefined } })?.name
 		?? Object.keys(file.profiles)[0];
 	let feedback: string | undefined;
-	let draftOverride: AgentModelConfig | undefined;
-	// The unsaved mode draft carried across a reopen that keeps the routing draft.
-	let modeDraftOverride: OrchestratorMode | undefined;
-	let controlledDraftOverride: boolean | undefined;
+	const drafts = sessionProfileDrafts(ctx.sessionManager?.getSessionId?.());
 	// Read once per visit: the opening read serves the first one.
 	let authorityAvailable = true;
-	// #3739 S4: each profile's saved state when this screen last showed or wrote
-	// it. A save whose profile no longer matches on disk is refused, not merged.
-	const baseline = new Map<string, ProfileBaseline>();
-	const baselineOf = (name: string) => baseline.get(name) ?? profileBaseline(file, name);
-	const rememberBaseline = (name: string) => baseline.set(name, profileBaseline(file, name));
-	// The refused draft is rebased: the next visit shows the saved values with
-	// only the fields this screen edited from its baseline on top, so saving
-	// again overwrites just those fields. A deleted profile keeps the whole draft.
-	const refreshAfterConflict = (conflict: ProfileChangedElsewhereError, draft: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean) => {
-		const base = baselineOf(conflict.profile);
+	// #3739 S4: a carried draft keeps the saved revision and values it was edited against.
+	const baselineOf = (name: string) => drafts.get(name)?.baseline ?? profileBaseline(file, name);
+	const keepDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name), recreate = baseline.revision === undefined && drafts.has(name)) => {
+		if (recreate || profileDraftDiffers(values, baseline.config, baseline.workflow)) {
+			const { config, orchestratorMode, controlledEngineering } = values;
+			drafts.set(name, { config, orchestratorMode, controlledEngineering, baseline });
+		} else drafts.delete(name);
+	};
+	let shownSnapshot: AgentModelConfig | undefined;
+	const keepShownDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name)) => {
+		// Merely viewing the session's copy doesn't make it a retained draft.
+		if (shownSnapshot === undefined || drafts.has(name) || profileDraftDiffers(values, shownSnapshot, baseline.workflow)) keepDraft(name, values, baseline);
+	};
+	// A draft of a deleted profile still has a tab, but is not in the saved store.
+	const fileForTabs = (): AgentProfilesFile => {
+		const missing = [...drafts.keys()].filter((name) => !hasOwnProfile(file.profiles, name));
+		return missing.length === 0 ? file : { ...file, profiles: { ...file.profiles, ...Object.fromEntries(missing.map((name) => [name, {}])) } };
+	};
+	const refreshAfterConflict = (conflict: ProfileChangedElsewhereError, values: ProfileDraftValues, base = baselineOf(conflict.profile)) => {
+		const name = conflict.profile;
 		file = conflict.current;
-		rememberBaseline(conflict.profile);
 		feedback = conflict.message;
-		// A deleted profile keeps the whole draft, workflow edits included, so the
-		// retry that recreates it keeps them (#3739 review).
-		const deleted = !hasOwnProfile(file.profiles, conflict.profile);
-		const saved = deleted ? undefined : baselineOf(conflict.profile);
-		draftOverride = deleted ? cloneModelConfig(draft) : rebaseProfileDraft(base.config, saved?.config ?? base.config, draft);
-		modeDraftOverride = orchestratorMode !== undefined && orchestratorMode !== base.workflow.orchestratorMode ? orchestratorMode : undefined;
-		controlledDraftOverride = controlledEngineering !== undefined && controlledEngineering !== (base.workflow.controlledEngineering === true)
-			? controlledEngineering
-			: undefined;
+		const saved = profileBaseline(file, name);
+		// Keep only this screen's own edits on top of the refreshed saved values.
+		// A deleted profile keeps the whole routing draft so it can be recreated.
+		keepDraft(name, {
+			config: saved.revision === undefined ? values.config : rebaseProfileDraft(base.config, saved.config, values.config),
+			orchestratorMode: values.orchestratorMode === base.workflow.orchestratorMode ? undefined : values.orchestratorMode,
+			controlledEngineering: values.controlledEngineering === (base.workflow.controlledEngineering === true) ? undefined : values.controlledEngineering,
+		}, saved, saved.revision === undefined);
+	};
+	const checkRevision = (current: AgentProfilesFile, name: string, baseline: ProfileBaseline, edited: boolean) => {
+		if (profileRevision(current, name) !== baseline.revision) throw new ProfileChangedElsewhereError(name, current, edited);
 	};
 	// This screen's save of one profile, applied to the store read right before the write.
 	// `edited` is false when the screen shows the stored routing as it was: the refusal then has no edits to keep.
-	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, edited = true) =>
+	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, edited = true, baseline = baselineOf(name)) =>
 		(current: AgentProfilesFile): AgentProfilesFile => {
-			if (profileRevision(current, name) !== baselineOf(name).revision) throw new ProfileChangedElsewhereError(name, current, edited);
+			checkRevision(current, name, baseline, edited);
 			let next = hasOwnProfile(current.profiles, name)
 				? updateProfile(current, name, cloneModelConfig(config))
 				: createProfile(current, name, cloneModelConfig(config));
@@ -7249,52 +7289,57 @@ async function openProfilesPanelLoop(
 			}
 			return next;
 		};
-	// `shown` is the routing on screen when it differs from what is written (use-session's workflow save).
-	// A refusal sets the draft overrides for the next visit; any other failure leaves them to the caller.
-	const writeDraft = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, shown = config): boolean => {
+	// `config` may be the saved routing on a workflow-only write from Use in this session.
+	const writeDraft = (name: string, values: ProfileDraftValues, config = values.config): boolean => {
+		const { orchestratorMode, controlledEngineering } = values;
 		try {
 			file = updateProfilesFile(path, saveMutation(name, config, orchestratorMode, controlledEngineering));
-			rememberBaseline(name);
+			keepDraft(name, values, profileBaseline(file, name));
 			return true;
 		} catch (error) {
-			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error, shown, orchestratorMode, controlledEngineering);
-			else feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
+			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error, values);
+			else {
+				keepDraft(name, values);
+				feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
+			}
 			return false;
 		}
 	};
-	const switchProfile: RoutingProfileSwitcher = (name, saveFirst, saveFirstMode, saveFirstControlledEngineering) => {
-		const previous = selectedName!;
-		// The open screen already took this visit's carried drafts; a refusal below sets fresh ones.
-		draftOverride = undefined;
-		if (saveFirst && !writeDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering)) {
-			const error = feedback ?? `"${previous}" was not saved.`;
-			// A changed profile stays on screen rebased, as a reopen would show it (#3739 S4).
-			const refreshed = draftOverride !== undefined && hasOwnProfile(file.profiles, previous)
-				? { file, draft: draftOverride, modeDraft: modeDraftOverride, controlledEngineeringDraft: controlledDraftOverride }
-				: undefined;
-			feedback = undefined;
-			draftOverride = undefined;
-			modeDraftOverride = undefined;
-			controlledDraftOverride = undefined;
-			return refreshed ? { error, refreshed } : { error };
-		}
-		selectedName = name;
-		// The screen now shows this profile as the store holds it.
-		rememberBaseline(name);
-		// The profile this session launches with, bound or frozen: the tab marked ◉.
+	const savePanelDraft = (name: string, values: ProfileDraftValues) => {
+		// A refused write cannot use this baseline for rollback: it must match the
+		// store right before the save. The default comes from the store just written.
+		const before = cloneModelConfig(baselineOf(name).config);
+		if (!writeDraft(name, values)) return undefined;
+		return { refreshDefault: file.active === name ? before : undefined };
+	};
+	const tabView = (name: string, tabs: AgentProfilesFile, feedback?: string, showSaved = false): RoutingTablePanelRequest => {
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
+		shownSnapshot = !showSaved && launch?.snapshot === true && launch.name === name ? launch.modelProfiles : undefined;
 		return {
-			file,
+			name,
+			config: shownSnapshot ?? baselineOf(name).config,
+			file: tabs,
+			retainedDraft: drafts.get(name),
 			sessionBoundName: launch?.name,
 			sessionBoundSnapshot: launch?.snapshot === true,
 			pinWinner: pinWinner(),
 			notices: routingScreenNotices(ctx, file, name, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
-			feedback: `${saveFirst ? `Saved "${previous}". ` : ""}Showing "${name}".`,
+			feedback,
 		};
 	};
-	// The same canonical comparison as use-session: key order alone is never an edit (#3840).
-	const differsFromStore = (name: string, config: AgentModelConfig) =>
-		profileDefinitionDigest(config) !== profileDefinitionDigest(file.profiles[name]);
+	const switchProfile: RoutingProfileSwitcher = (name, draft) => {
+		if (draft === null) {
+			// Read without seeding or writing; don't discard the draft unless there's a saved version to show.
+			const current = readProfilesFileResult(path);
+			if (current.status !== "valid" || !hasOwnProfile(current.file.profiles, name)) {
+				return `"${name}" was not reverted: no saved definition is available.`;
+			}
+			file = current.file;
+			drafts.delete(name);
+		} else keepShownDraft(selectedName!, draft);
+		selectedName = name;
+		return tabView(name, fileForTabs(), draft === null ? `Showing saved "${name}".` : `Showing "${name}".`, draft === null);
+	};
 	// Pi's runner invalidates this command ctx in a microtask when a reload or
 	// session replacement lands, possibly while a panel or input step is still in
 	// flight. Every step therefore re-checks the ctx when it settles (or throws),
@@ -7311,6 +7356,40 @@ async function openProfilesPanelLoop(
 		if (!isCommandContextActive(ctx)) throw stale;
 		return value;
 	};
+	// models.json follows the saved default through the same guarded apply as
+	// Make default (#3484), but refreshing it never re-pins or moves a pinned
+	// or explicitly bound session's live orchestrator.
+	async function refreshSavedDefault(name: string, preSaveRouting: AgentModelConfig): Promise<string> {
+		const saved = `Saved "${name}".`;
+		const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
+		const notRefreshed = () => hasWinningPin()
+			? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
+			: "global routing was not refreshed; Make default refreshes it.";
+		if (!beginDesktopProfileApply()) {
+			return `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`;
+		}
+		try {
+			const savedRevision = profileRevision(file, name);
+			let changedMeanwhile = false;
+			const applyReport: ProfilesPanelReport = {
+				// Check the revision after confirmation: never take back a concurrent default or edit.
+				saveDraft: (current) => {
+					if (current.active === name && profileRevision(current, name) === savedRevision) return current;
+					changedMeanwhile = true;
+					throw new Error(`another session changed the default or "${name}" while the apply dialog was open; nothing was applied.`);
+				},
+			};
+			const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable) || hasWinningPin();
+			const config = cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
+			file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+			if (applyReport.applied === true) return `${saved} New sessions use the updated default.`;
+			return changedMeanwhile
+				? `${saved} Another session changed the default or this profile meanwhile, so the ${notRefreshed()}`
+				: `${saved} The ${notRefreshed()}`;
+		} finally {
+			endDesktopProfileApply();
+		}
+	}
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7319,46 +7398,40 @@ async function openProfilesPanelLoop(
 	async function runProfilesPanelSteps(): Promise<void> {
 		while (true) {
 			if (!isCommandContextActive(ctx)) return;
-			// A draft of a profile deleted in another session stays on its tab until saved or left (#3739 S4).
-			if (selectedName === undefined || (!hasOwnProfile(file.profiles, selectedName) && draftOverride === undefined)) {
-				selectedName = Object.keys(file.profiles)[0];
-				draftOverride = undefined;
-			}
+			const tabs = fileForTabs();
+			if (selectedName === undefined || !hasOwnProfile(tabs.profiles, selectedName)) selectedName = Object.keys(tabs.profiles)[0];
 			if (selectedName === undefined) {
 				ctx.ui.notify("el Gentleman has no profiles left. Run /gentle:profiles again to seed one from the routing in effect.", "info");
 				return;
 			}
 			const shown = selectedName;
-			const stored = cloneModelConfig(normalizeModelConfig(file.profiles[shown]) ?? {});
-			// A carried draft keeps the baseline it was edited against.
-			if (draftOverride === undefined) rememberBaseline(shown);
 			authorityAvailable = openingAuthority ?? sessionProfileAuthorityAvailable(ctx);
 			openingAuthority = undefined;
-			const launch = sessionLaunchProfile(ctx, authorityAvailable);
-			const result = await step(() => showRoutingTablePanel(ctx, {
-				name: shown,
-				config: draftOverride ?? stored,
-				// The deleted profile's tab, shown empty so the whole draft reads as unsaved.
-				file: hasOwnProfile(file.profiles, shown) ? file : { ...file, profiles: { ...file.profiles, [shown]: {} } },
-				modeDraft: modeDraftOverride,
-				controlledEngineeringDraft: controlledDraftOverride,
-				sessionBoundName: launch?.name,
-				sessionBoundSnapshot: launch?.snapshot === true,
-				pinWinner: pinWinner(),
-				feedback,
-				notices: routingScreenNotices(ctx, file, shown, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
-				switchProfile,
-			}));
-			draftOverride = undefined;
+			const result = await step(() => showRoutingTablePanel(ctx, { ...tabView(shown, tabs, feedback), switchProfile }));
 			feedback = undefined;
-			modeDraftOverride = undefined;
-			controlledDraftOverride = undefined;
 			const previous = selectedName;
-			if (result.saveFirst && !writeDraft(previous, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering)) {
-				draftOverride ??= result.saveFirst;
+			// Undoing the last edit clears the draft, not the displayed revision for this action.
+			const displayed = baselineOf(previous);
+			if (result.editorDraft === null) drafts.delete(previous);
+			else if (result.editorDraft) keepShownDraft(previous, result.editorDraft);
+			// Save, and Save and switch before create or duplicate, refresh a saved default (#3851).
+			const saving = result.type === "save";
+			const values = saving ? result : result.saveFirst && {
+				config: result.saveFirst, orchestratorMode: result.saveFirstMode, controlledEngineering: result.saveFirstControlledEngineering,
+			};
+			let refreshDefault: AgentModelConfig | undefined;
+			if (values) {
+				const save = savePanelDraft(previous, values);
+				if (!save) continue;
+				refreshDefault = save.refreshDefault;
+			}
+			const saveStatus = refreshDefault !== undefined ? await refreshSavedDefault(previous, refreshDefault)
+				: values ? `Saved "${previous}".` : "";
+			if (saving) {
+				feedback = saveStatus;
 				continue;
 			}
-			const savedNote = result.saveFirst ? `Saved "${previous}". ` : "";
+			const savedNote = saveStatus ? `${saveStatus} ` : "";
 			switch (result.type) {
 				case "close":
 					return;
@@ -7371,9 +7444,6 @@ async function openProfilesPanelLoop(
 						? "the orchestrator"
 						: result.target === ROUTING_ALL_ROW ? "every agent" : sanitizeTerminalText(result.target);
 					const answer = await step(() => ctx.ui.input(`Custom model id for ${label}`, "provider/model"));
-					draftOverride = cloneModelConfig(result.config);
-					modeDraftOverride = result.modeDraft;
-					controlledDraftOverride = result.controlledEngineeringDraft;
 					if (answer === undefined || answer.trim() === "") {
 						feedback = "No custom model set.";
 						continue;
@@ -7383,46 +7453,35 @@ async function openProfilesPanelLoop(
 						feedback = "Custom model id must be one provider/model line using letters, numbers, '.', '-', '_', '~', ':', '@', '/', '+', '%' only.";
 						continue;
 					}
+					const config = cloneModelConfig(result.config);
 					const keys = result.target === ROUTING_ALL_ROW ? modelAssignmentNames(ctx.cwd) : [result.target];
-					for (const key of keys) draftOverride[key] = { ...(draftOverride[key] ?? {}), model };
+					for (const key of keys) config[key] = { ...(config[key] ?? {}), model };
+					keepDraft(previous, { ...drafts.get(previous), config });
 					feedback = `${label}: model ${model}. Save keeps it in "${previous}".`;
 					continue;
 				}
-				case "save":
-					if (writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) feedback = `Saved "${previous}".`;
-					else draftOverride ??= result.config;
-					continue;
 				case "use-session": {
 					// A Desktop apply_profile rewrites the same store and routing from its own
 					// snapshot; this action, including its save, waits until it answers.
 					if (!beginDesktopProfileApply()) {
 						feedback = "Gentle Desktop is applying a profile right now; nothing was saved or applied. Try again when it finishes.";
-						// Keep what is on screen: the next visit shows the same unsaved edits.
-						if (result.config) draftOverride = cloneModelConfig(result.config);
-						modeDraftOverride = result.orchestratorMode;
-						controlledDraftOverride = result.controlledEngineering;
 						continue;
 					}
 					try {
 						// B1 (gentle-shell#3840): what you see is what THIS session uses.
 						// Routing edits bind as a private snapshot, never a store write.
 						// A tab switch may have changed the shown profile since this visit opened.
-						const config = result.config ?? cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {});
-						const edited = differsFromStore(previous, config);
-						// A toggled mode persists before the bind: Enter never leaves it behind,
-						// and the status line says so. It persists the saved routing, never the draft.
-						const modeChanged = result.orchestratorMode !== undefined
-							&& result.orchestratorMode !== readProfileWorkflow(file, previous).orchestratorMode;
-						const controlledChanged = result.controlledEngineering !== undefined
-							&& result.controlledEngineering !== readProfileWorkflow(file, previous).controlledEngineering;
-						if ((modeChanged || controlledChanged) && !writeDraft(previous, cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}), result.orchestratorMode, result.controlledEngineering, config)) {
-							draftOverride ??= config;
-							continue;
-						}
+						const base = baselineOf(previous);
+						const config = result.config ?? base.config;
+						const values = { config, orchestratorMode: result.orchestratorMode, controlledEngineering: result.controlledEngineering };
+						// A toggled mode persists before the bind, with the saved routing, never the draft.
+						const modeChanged = result.orchestratorMode !== undefined && result.orchestratorMode !== base.workflow.orchestratorMode;
+						const controlledChanged = result.controlledEngineering !== undefined && result.controlledEngineering !== (base.workflow.controlledEngineering === true);
+						if (modeChanged || controlledChanged) {
+							if (!writeDraft(previous, values, base.config)) continue;
+						} else keepShownDraft(previous, values);
 						const report: ProfilesPanelReport = { workflowSaved: modeChanged || controlledChanged };
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "use-session", name: previous, config }, report));
-						// The routing draft stays a draft: the next visit still shows the unsaved edits.
-						if (edited) draftOverride = config;
 						feedback = `${modeChanged ? `"${previous}" now keeps its orchestrator in ${result.orchestratorMode} mode. ` : ""}${controlledChanged ? `"${previous}" now has Controlled Engineering ${result.controlledEngineering ? "on" : "off"}. ` : ""}${report.status ?? ""}`.trim() || undefined;
 						continue;
 					} finally {
@@ -7434,37 +7493,77 @@ async function openProfilesPanelLoop(
 					// snapshot; this action, including its save, waits until it answers.
 					if (!beginDesktopProfileApply()) {
 						feedback = "Gentle Desktop is applying a profile right now; nothing was saved or applied. Try again when it finishes.";
-						draftOverride = cloneModelConfig(result.config);
 						continue;
 					}
 					try {
-						// Make default saves what you see, but only once the guarded global
-						// apply is confirmed: the save rides in the same write as the claim,
-						// so No leaves the store untouched (#3739 S3). It runs with or without
-						// edits, so the conflict check also covers a stale screen pressing `d`.
-						// With no edits there is no draft to keep: a refusal only reloads the saved values.
-						const edited = differsFromStore(previous, result.config);
-						let refused: ProfileChangedElsewhereError | undefined;
-						const report: ProfilesPanelReport = {
-							saveDraft: (current) => {
-								try {
-									return saveMutation(previous, result.config, undefined, undefined, edited)(current);
-								} catch (error) {
-									if (error instanceof ProfileChangedElsewhereError) refused = error;
-									throw error;
-								}
-							},
-						};
-						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
-						// "Saved" is claimed only when this confirmation actually wrote the edits.
-						const saved = edited && hasOwnProfile(file.profiles, previous) && profileDefinitionDigest(file.profiles[previous]) === profileDefinitionDigest(result.config);
-						if (refused) {
-							refreshAfterConflict(refused, edited ? result.config : cloneModelConfig(normalizeModelConfig(refused.current.profiles[previous]) ?? {}));
-							if (!edited) draftOverride = undefined;
+						const draft = drafts.get(previous);
+						const values = { ...draft, config: result.config };
+						const hasEdits = draft !== undefined || profileDraftDiffers(values, displayed.config, displayed.workflow);
+						const saveChoice = "Save and make default";
+						const savedChoice = "Make the saved version default";
+						const choice = hasEdits
+							? await step(() => ctx.ui.select(`Make default for "${previous}"?`, [saveChoice, savedChoice, "Cancel"]))
+							: saveChoice;
+						if (choice !== saveChoice && choice !== savedChoice) {
+							feedback = `"${previous}" was not made the default.`;
 							continue;
 						}
-						// Declined or failed: the unsaved edits stay on screen.
-						if (edited && !saved) draftOverride = result.config;
+						const savedOnly = choice === savedChoice;
+						// An untouched snapshot is not a draft. Only rebase it when the user tried to save it.
+						const rebaseEdits = savedOnly ? draft !== undefined : hasEdits;
+						const mutate = saveMutation(previous, values.config, values.orchestratorMode, values.controlledEngineering, rebaseEdits, displayed);
+						let refused: ProfileChangedElsewhereError | undefined;
+						const captureConflict = <T>(action: (current: AgentProfilesFile) => T) => (current: AgentProfilesFile): T => {
+							try {
+								return action(current);
+							} catch (error) {
+								if (error instanceof ProfileChangedElsewhereError) refused = error;
+								throw error;
+							}
+						};
+						let draftSaveNotice: string | undefined;
+						if (!savedOnly && hasEdits) {
+							const changes: string[] = [];
+							const { config, workflow } = displayed;
+							const describeRoute = (entry: AgentRoutingEntry | undefined) => {
+								if (entry === undefined) return "not set";
+								const selection = formatOrchestratorSelection(entry);
+								return entry.model === undefined && entry.tier !== undefined ? `${selection} · ${entry.tier}` : selection;
+							};
+							for (const name of [...new Set([...Object.keys(config), ...Object.keys(values.config)])].sort()) {
+								const from = describeRoute(config[name]);
+								const to = describeRoute(values.config[name]);
+								if (from !== to) changes.push(`${sanitizeTerminalText(name)}: ${from} → ${to}`);
+							}
+							if (values.orchestratorMode !== undefined && values.orchestratorMode !== workflow.orchestratorMode) {
+								changes.push(`Orchestrator mode: ${workflow.orchestratorMode} → ${values.orchestratorMode}`);
+							}
+							if (values.controlledEngineering !== undefined && values.controlledEngineering !== (workflow.controlledEngineering === true)) {
+								changes.push(`Controlled Engineering: ${workflow.controlledEngineering ? "on" : "off"} → ${values.controlledEngineering ? "on" : "off"}`);
+							}
+							draftSaveNotice = ` This will save the draft to profiles.json${changes.length > 0 ? `: ${changes.join("; ")}` : ""}.`;
+						}
+						// The guard runs on the store read for the claim, after any diff confirmation.
+						// Saving rides in the same write; saved-only claims without editing the definition.
+						const report: ProfilesPanelReport = savedOnly
+							? { checkSavedProfile: captureConflict((current) => checkRevision(current, previous, displayed, rebaseEdits)) }
+							: { saveDraft: captureConflict(mutate), draftSaveNotice };
+						const beforeApply = file;
+						const config = savedOnly ? displayed.config : values.config;
+						file = await step(() => runProfilesPanelAction(ctx, live, path, beforeApply, { type: "apply-global", name: previous, config }, report));
+						if (refused) {
+							if (rebaseEdits) refreshAfterConflict(refused, values, displayed);
+							else {
+								file = refused.current;
+								feedback = refused.message;
+							}
+							continue;
+						}
+						// A declined apply returns the same file, even if another session saved matching values.
+						const saved = !savedOnly && hasEdits && file !== beforeApply && hasOwnProfile(file.profiles, previous)
+							&& !profileDraftDiffers(values, file.profiles[previous], readProfileWorkflow(file, previous));
+						if (saved) keepDraft(previous, values, profileBaseline(file, previous));
+						else keepShownDraft(previous, values, displayed);
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`
@@ -7503,10 +7602,11 @@ async function openProfilesPanelLoop(
 					continue;
 				}
 				default: {
-					const report: ProfilesPanelReport = {};
+					const report: ProfilesPanelReport = { hasDraft: (name) => drafts.has(name) };
 					file = await step(() => runProfilesPanelAction(ctx, live, path, file, result, report));
 					selectedName = report.selectedName ?? selectedName;
 					if (result.type === "delete" && !hasOwnProfile(file.profiles, previous)) {
+						drafts.delete(previous);
 						feedback = `Deleted "${previous}".`;
 					} else if (result.type === "pin") {
 						feedback = report.status ?? (pinWinner() === previous
@@ -7515,12 +7615,10 @@ async function openProfilesPanelLoop(
 					} else {
 						feedback = report.status ? `${savedNote}${report.status}` : savedNote || undefined;
 					}
-					// Rename, pin, and a declined delete keep the profile on screen; carry
-					// unsaved edits across them instead of reloading from the store.
-					if (result.draft && hasOwnProfile(file.profiles, selectedName) && (selectedName === previous || result.type === "rename")) {
-						draftOverride = result.draft;
-						// A renamed profile keeps the baseline its draft was edited against.
-						if (selectedName !== previous) baseline.set(selectedName, baselineOf(previous));
+					if (result.type === "rename" && selectedName !== previous) {
+						const draft = drafts.get(previous);
+						if (draft) drafts.set(selectedName, draft);
+						drafts.delete(previous);
 					}
 				}
 			}
@@ -13107,7 +13205,10 @@ function createGentleAiExtensionForTesting(
 		}
 		const startupEpoch = reminderEpoch;
 		const profileSessionId = ctx.sessionManager?.getSessionId?.();
-		if (profileSessionId) clearSessionProfileBinding(profileSessionId);
+		if (profileSessionId) {
+			clearSessionProfileBinding(profileSessionId);
+			if (event.reason === "resume") clearSessionProfileDrafts(profileSessionId);
+		}
 		const profileSession = sessionProfiles.start(ctx.sessionManager, (type, data) => pi.appendEntry(type, data), event);
 		// gentle-shell#2742: only a session's own start tells this process its
 		// startup state; anything else leaves it unknown.
