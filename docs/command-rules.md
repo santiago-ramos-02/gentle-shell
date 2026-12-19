@@ -32,6 +32,7 @@ Rules apply only with `autonomousMode` on. With it off, every guarded command as
 | `gitBranchDeleteForce` | `git branch -D` and forced deletes | confirm |
 | `npmPublish` | `npm publish` | block |
 | `piRemove` | `pi remove` | confirm |
+| `intercomCredential` | `gentle-shell intercom pair`, `link`, `unlink`, `revoke`, `serve` | confirm |
 | `fileDeletion` | recursive `rm`, `find -delete` | confirm |
 | `databaseWipe` | SQL `DROP`, `TRUNCATE`, `DELETE` without `WHERE` | confirm |
 

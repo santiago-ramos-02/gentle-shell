@@ -24,6 +24,7 @@ export const COMMAND_RULES = {
 	gitBranchDeleteForce: { label: "forced git branch deletion", autonomousDefault: "confirm" },
 	npmPublish: { label: "npm publish", autonomousDefault: "block" },
 	piRemove: { label: "pi remove", autonomousDefault: "confirm" },
+	intercomCredential: { label: "gentle-shell intercom pair/link/unlink/revoke/serve", autonomousDefault: "confirm" },
 	fileDeletion: { label: "recursive file deletion (rm -r, find -delete)", autonomousDefault: "confirm" },
 	databaseWipe: { label: "database wipe (DROP, TRUNCATE, DELETE without WHERE)", autonomousDefault: "confirm" },
 }                                                                                           ;

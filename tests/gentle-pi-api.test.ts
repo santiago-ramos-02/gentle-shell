@@ -117,7 +117,7 @@ test("command rules are read with every built-in rule and edited without losing 
 	const initial = ok("state", { cwd: project }).commandRules;
 	assert.equal(initial.autonomousMode, false);
 	assert.deepEqual(initial.rules.map((rule: { key: string }) => rule.key), [
-		"gitPush", "gitRebase", "gitBranchDeleteForce", "npmPublish", "piRemove", "fileDeletion", "databaseWipe",
+		"gitPush", "gitRebase", "gitBranchDeleteForce", "npmPublish", "piRemove", "intercomCredential", "fileDeletion", "databaseWipe",
 	]);
 	assert.ok(initial.rules.every((rule: { action: unknown }) => rule.action === null));
 	assert.ok(initial.alwaysBlocked.includes("git reset --hard"));

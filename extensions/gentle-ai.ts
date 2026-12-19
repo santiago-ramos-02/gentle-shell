@@ -2031,6 +2031,8 @@ const GUARDED_KEY_PATTERNS: Record<PatternRuleKey, RegExp> = {
 	gitBranchDeleteForce: /\bgit\s+(branch)\s+(?:-[a-zA-Z]*D[a-zA-Z]*|-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*|--delete\b[^\r\n;&|]*--force\b|--force\b[^\r\n;&|]*--delete\b)/,
 	npmPublish: /\bnpm\s+(publish)\b/,
 	piRemove: /\bpi\s+(remove)\b/,
+	// #3664: issuing, storing or revoking LAN credentials and opening a listener.
+	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve)\b/,
 };
 
 // A guarded push grant is the operation plus its option variant; operands stay
