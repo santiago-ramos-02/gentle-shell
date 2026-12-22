@@ -202,6 +202,21 @@ export function unknownFrontmatterKeys(text        )           {
 	return Object.keys(parseFrontmatter(text).data).filter((key) => !KNOWN_AGENT_FRONTMATTER_KEYS.includes(key));
 }
 
+// Pi 1.6/1.8 createMcpToolName caps IDs at 64, including the _<8 hex> suffix.
+export function piTruncationSuffix(name        ) {
+	return name.length === 64 ? /_[0-9a-f]{8}$/.exec(name) : null;
+}
+
+export function isExactMcpId(name        )          {
+	return name.startsWith("mcp__") && (name.includes("__", "mcp__".length) || piTruncationSuffix(name) !== null);
+}
+
+export const LOCAL_TOOLS_MARKER = "# gentle-shell: local tools";
+
+export function hasLocalToolsPolicy(text        )          {
+	return text.startsWith("---") && text.split(/\r?\n---/, 1)[0].split(/\r?\n/).includes(LOCAL_TOOLS_MARKER);
+}
+
 export function parseAgentDefinition(text        , filePath        , scope            )                                         {
 	const { data, body } = parseFrontmatter(text);
 	const thinking = parseThinking(scalar(data.thinking) ?? scalar(data.effort) ?? scalar(data.thinking_level));
@@ -301,7 +316,11 @@ export function discoverAgentsIn(roots                , directories             
 			else {
 				for (const key of unknownFrontmatterKeys(text)) overlays.notices.push(`${filePath}: unknown frontmatter key "${key}" is ignored`);
 				const tools = applyToolOverlay(parsed.tools, overlays.entries[parsed.name]);
-				agents.set(parsed.name, { ...parsed, tools });
+				// Empty lists normally select runner defaults. A restricted copy
+				// whose last grant was removed by an overlay must not inherit them.
+				if (!tools.length && hasLocalToolsPolicy(text)) {
+					agents.set(parsed.name, { ...parsed, tools: ['"*": false'] });
+				} else agents.set(parsed.name, { ...parsed, tools });
 				sources.set(parsed.name, source);
 			}
 		}
