@@ -8,7 +8,16 @@ For large authorized implementation (Task Size in the always-on core), the paren
 
 1. A header of two or three lines: objective, branch, delivery strategy, and test runner.
 2. `## Specs`: numbered `S1`..`Sn` requirements, constraints, and acceptance criteria with their checks. Quote the user's exact strings, error messages, commands, and examples verbatim, in the user's language; you may number and order them, but never summarize or reword those fragments. Do not add requirements the user never asked for; mark assumptions as assumptions.
-3. `## Tasks`: one line per task, using stable task IDs, with its linked `S#`, route (who writes it), status, and commit identity or RED/GREEN evidence.
+3. `## Tasks`: one line per task, using stable task IDs, with its linked `S#`, route (who writes it), status, and commit identity or RED/GREEN evidence. Write each line exactly like these, never as a table, a bullet without a checkbox, a nested list, or bold:
+
+   ```md
+   - [ ] T1 (S1, S3) inline · Import keeps the layer order
+   - [x] T2 (S2) delegated · Attribute table sorts by any column · 95ee74d0
+   - [ ] T3 (S4) inline · Export to PDF · blocked: waiting for the printer API key
+   - [ ] T4 (S5) inline · Reminder emails · dropped
+   ```
+
+   `[x]` means done. Put longer notes in `## Log`, and use checkboxes nowhere else in the document, because tools count them to show progress. When you next update an unfinished document that uses another shape, rewrite its task lines in this one and keep their IDs and status.
 4. `## Log`: the logbook. `L1` holds the user's original request verbatim; later user corrections are logged verbatim with their date. Problem analysis, rationale for meaningful accepted changes, verification evidence, progress, and next step go here. Routine corrections stay brief; no exhaustive decision journal.
 
 Mirror the full current document and repository-relative file locator, not only a summary or completion notice. Update the feature document with targeted edits; never rewrite the whole file to change a task line or append a log entry. When a code-execution tool such as `codemode` is available, refresh the Engram mirror inside one script that reads the file and saves its content, so the document is never re-emitted as output tokens.
