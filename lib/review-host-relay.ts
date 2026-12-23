@@ -366,6 +366,7 @@ export interface ReviewHostRelayRequest {
 	 * materialize, naming {@link ReviewHostRelayRequest.routingKey}.
 	 */
 	readonly selection?: string;
+	readonly fallbacks?: InProcessReviewerRequest["fallbacks"];
 	/** The routing entry's thinking label, forwarded verbatim to the completion. */
 	readonly thinking?: string;
 	/** Requested profile tier; the provider decides whether it is supported. */
@@ -686,6 +687,7 @@ function snapshotReviewHostRelayRequest(request: ReviewHostRelayRequest): Review
 	});
 	return Object.freeze({
 		...request,
+		...(request.fallbacks ? { fallbacks: Object.freeze(request.fallbacks.map(step => Object.freeze({ ...step }))) } : {}),
 		captureArgumentTokens: Object.freeze([...request.captureArgumentTokens]),
 		...(submission === undefined ? {} : { submission }),
 		...reviewerSelection,
@@ -805,6 +807,7 @@ async function prepareSnapshotReviewHostRelaySlot(
 		outcome = await runReviewer(
 			{
 				selection: preparedRequest.selection!,
+				...(preparedRequest.fallbacks ? { fallbacks: preparedRequest.fallbacks } : {}),
 				...(preparedRequest.thinking === undefined ? {} : { thinking: preparedRequest.thinking }),
 				...(preparedRequest.tier === undefined ? {} : { tier: preparedRequest.tier }),
 				...(preparedRequest.reviewerTransport === undefined ? {} : { transport: preparedRequest.reviewerTransport }),
