@@ -57,6 +57,7 @@ import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessio
 import { hasReviewSessionPermission, resolveCanonicalGitRepositoryIdentitySync, type ReviewSessionManager } from "../lib/review-session-standing-permission.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { applyReviewReviewerActivity, isReviewReviewerActivity, REVIEW_REVIEWER_ACTIVITY_EVENT } from "../lib/review-reviewer-activity.ts";
+import { isSessionOwnStart } from "../lib/session-own-start.ts";
 import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
@@ -2463,8 +2464,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 
 	// Restores this exact session's own finished subagents as visible history
-	// on an explicit resume, or on startup into a session that already has
-	// entries -- never on new, fork, or reload (see the session_start handler's
+	// on an explicit resume, or on startup into a session that started
+	// before -- never on new, fork, or reload (see the session_start handler's
 	// preexisting check below, which is the actual gate). Marked in
 	// restoredTaskIds like any other disk restoration, so it stays
 	// non-cancellable (ownedTaskIds never gained the id either way) and is
@@ -3949,12 +3950,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// "resume") when the CLI is launched directly into an existing session
 		// file, e.g. --continue or the --resume picker (agent-session.js:152
 		// defaults to "startup"); that case restores too, but only when the
-		// session actually has prior entries -- a brand-new session can also be
-		// announced as "startup", and a fresh session has none. "new", "fork",
+		// session started before -- a brand-new session is also announced as
+		// "startup" and has no tasks to read (gentle-shell#2862). "new", "fork",
 		// and "reload" never restore here, matching the existing on-demand
 		// resolveTask path for anything else.
 		const sessionId = ctx.sessionManager.getSessionId();
-		const preexisting = event.reason === "resume" || (event.reason === "startup" && ctx.sessionManager.getEntries().length > 0);
+		const preexisting = event.reason === "resume" || (event.reason === "startup" && !isSessionOwnStart(event, ctx.sessionManager));
 		if (preexisting && sessionId) sessionRestoration = restoreSessionHistory(ctx, sessionId);
 		try {
 			presence = startPresence(ctx.sessionManager);
