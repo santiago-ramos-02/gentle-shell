@@ -50,26 +50,39 @@ session directly — the TUI command and its push-to-talk are not involved.
 | `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background. Wait for `voice_update` with `recording: true` before speaking. A failure carries an error code instead. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
 | `voice_cancel` | Discards the recording and releases the local worker, including an idle one. |
+| `voice_settings` | `{ installed, microphone, microphones, vocabulary, vocabulary_limit }`. `microphone` is the chosen `{ id, name }`, connected or not, or null for the system default. `microphones` is null until a first listing finished; a new one starts with each call and arrives in `voice_microphone`. |
+| `voice_set_settings` | Saves either `{ microphone }` (`{ id, name }` or null) or `{ vocabulary }` (the whole list) and answers like `voice_settings`. Anything it cannot save as sent is `invalid_request`. |
+| `voice_test_start` | Opens the chosen microphone to show its level; no audio is kept and no model is loaded. Closes by itself after a minute, and when a dictation starts. Refuses `not_installed`, `already_recording`. |
+| `voice_test_stop` | Closes the microphone test, if one is running. |
 
-**Desktop dictation stops after 10 consecutive seconds of quiet**, even if you
+The `voice_microphone` event carries `{ microphones, testing, level, error }`: the
+list, whether a test has the microphone open, its level from 0 to 10, and why a
+listing or test failed (`microphones_failed`, `microphone_missing`,
+`no_microphone`, `capture_failed`).
+
+**Desktop dictation stops after 15 consecutive seconds of quiet**, even if you
 haven't started speaking. Speaking again before then restarts the countdown.
-The app finishes dictation just like `voice_stop`: the text goes into your draft
-without being sent, and a blank transcript reports `no_speech`. Only reaching the
+The app finishes dictation just like `voice_stop`: everything said before the
+quiet goes into your draft without being sent, and a blank transcript reports `no_speech`. Only reaching the
 recording limit marks the transcript as truncated, even if both stops coincide.
 Terminal dictation is unchanged.
 
 The worker measures the microphone level locally in 20 ms windows, not the time
-between partial transcripts. Loud background noise can restart the countdown,
-and very quiet speech can count as silence.
+between partial transcripts. Speech is what rises above twice the background
+level, which it follows as the room changes. Sudden loud noise can restart the
+countdown, and speech barely above the background can count as silence.
 
 No voice method blocks the serial Desktop RPC channel on capture or decode.
 While recording, the worker settles the text of finished segments (see
 [Dictation session](#dictation-session)) and re-decodes only the audio after
-them every few seconds. Each text so far travels as a one-shot `partial` in
+them, resting 300 ms or as long as the last decode took, whichever is longer.
+The text still open is shown without its closing punctuation, because the
+recognizer ends every unfinished sentence with a period. Each text so far travels as a one-shot `partial` in
 `voice_update` (the start request enables it; the TUI never does). Partials
 pause while you are quiet and slow down when decoding is slow.
 The `voice_update` event carries the same fields as `voice_status` plus the
-one-shot `transcript` and `partial`: install progress (throttled), recording
+one-shot `transcript`, `partial` and `level` (how loud the speech is, from 0 for
+none to 10, at most ten times a second and only when it changes): install progress (throttled), recording
 state changes, the recording-limit auto-stop (which delivers its transcript
 the same way), transcript delivery, live partials, and failures. A session reset cancels any recording so no
 microphone survives the session; an install in flight survives the reset and
@@ -101,6 +114,34 @@ Longer terminal recordings use more memory; Desktop releases audio as its text
 settles. The transcription timeout is unchanged.
 Ten minutes is the supported setting ceiling, not a verified capture or
 transcription duration on real hardware.
+
+## Microphone
+
+Dictation records from the system's default microphone. The desktop app's
+Dictation page can choose another one, saved as `microphone` (`id` and `name`)
+in the same `voice-settings.json`; terminal dictation uses it too. If the
+chosen microphone is not connected, dictation reports `microphone_missing`
+instead of recording from a different one. A Gentle Shell older than this
+setting ignores the whole file while `microphone` or `vocabulary` is in it.
+
+## Vocabulary
+
+Names and technical terms the model does not know come out as similar common
+words. List them in the desktop app's Dictation page, or in `vocabulary`, in the
+same `voice-settings.json`, written the way you want to read them:
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "pushToTalk": true,
+  "vocabulary": ["Gentle Shell", "engram", "codegraph", "clippy"]
+}
+```
+
+Up to 100 entries of 40 characters at most, made of letters, digits, spaces and
+`. ' + # _ -`; anything else is skipped. Changes apply when the next recording
+starts, which loads the model again. The list makes a word more likely, it does
+not force it.
 
 ## Push-to-talk (hold Space)
 
@@ -293,7 +334,7 @@ submits the text or touches the editor; the caller decides what to do with it.
 - **Protocol.** JSON lines with schema `gentle.voice/v1`. The parent sends
   `start` (terminal) or `start-desktop` (each desktop take) with paths computed
   from the pinned manifests, then `stop` or `cancel`. The worker reports
-  `recording`, optional `partial` updates, `transcribing`, and one final
+  `recording`, optional `partial` and `level` updates, `transcribing`, and one final
   `result` or `error`. Line bounds apply separately to each take.
 
 The session has been tested only with scripted fake workers and with the real
